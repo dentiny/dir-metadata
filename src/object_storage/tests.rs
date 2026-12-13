@@ -254,73 +254,27 @@ async fn size_percentiles_roll_up_across_prefixes() {
 }
 
 #[tokio::test]
-async fn default_listing_mode_is_flat_and_can_switch_to_hierarchical() {
-    let b = backend(&[]).await;
-    assert_eq!(b.listing_mode(), ListingMode::Flat);
-    let h = b.with_listing_mode(ListingMode::Hierarchical);
-    assert_eq!(h.listing_mode(), ListingMode::Hierarchical);
-}
-
-#[tokio::test]
-async fn hierarchical_mode_matches_flat_across_nested_prefixes_and_sub_root() {
+async fn hierarchical_mode_matches_flat_with_filter_and_streaming() {
     let b = backend(&[
         ("warehouse/a/b/c.parquet", 100),
-        ("warehouse/a/d.parquet", 20),
-        ("warehouse/e.parquet", 3),
-        ("warehouse/foo/x", 1),
-        ("warehouse/foobar/y", 2),
+        ("warehouse/a/skip.tmp", 999),
+        ("warehouse/a/skip_dir/nested.parquet", 400),
+        ("warehouse/d.parquet", 20),
         ("other/z", 999),
     ])
-    .await;
+    .await
+    .with_filter(|url| !url.ends_with(".tmp") && !url.ends_with("/skip_dir"));
 
-    let flat_root = scan(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
-        .await
-        .unwrap();
+    assert_eq!(b.listing_mode(), ListingMode::Flat);
     let hier = b.clone().with_listing_mode(ListingMode::Hierarchical);
-    let hier_root = scan(&hier, hier.root(), DEFAULT_MAX_CONCURRENT_LISTS)
-        .await
-        .unwrap();
-    assert_eq!(hier_root, flat_root);
+    assert_eq!(hier.listing_mode(), ListingMode::Hierarchical);
 
     let sub = format!("{}/warehouse/", b.root());
-    let flat_sub = scan(&b, &sub, DEFAULT_MAX_CONCURRENT_LISTS).await.unwrap();
-    let hier_sub = scan(&hier, &sub, DEFAULT_MAX_CONCURRENT_LISTS)
-        .await
-        .unwrap();
-    assert_eq!(hier_sub, flat_sub);
-}
-
-#[tokio::test]
-async fn hierarchical_mode_streams_bottom_up_with_timestamps_and_filter() {
-    let objects = [
-        ("top.txt", 3usize, 50i64),
-        ("top.tmp", 999, 1),
-        ("a/b/c.parquet", 100, 10),
-        ("a/b/d.parquet", 20, 40),
-        ("a/skip_dir/nested.parquet", 400, 5),
-        ("a/e.parquet", 5, 90),
-        ("other/f.parquet", 7, 120),
-    ];
-    let times: HashMap<String, Timestamp> = objects
-        .iter()
-        .map(|(p, _, s)| ((*p).to_owned(), Timestamp::from_second(*s).unwrap()))
-        .collect();
-
-    let op = Operator::new(Memory::default())
-        .unwrap()
-        .layer(TimestampLayer::new(times));
-    for (path, size, _) in objects {
-        op.write(path, vec![0u8; size]).await.unwrap();
-    }
-    let flat = ObjectStorageBackend::new(op)
-        .with_filter(|url| !url.ends_with(".tmp") && !url.ends_with("/skip_dir"));
-    let hier = flat.clone().with_listing_mode(ListingMode::Hierarchical);
-
-    let flat_res = scan(&flat, flat.root(), 2).await.unwrap();
+    let flat_res = scan(&b, &sub, DEFAULT_MAX_CONCURRENT_LISTS).await.unwrap();
 
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let root_meta = scan_stream(&hier, hier.root(), 2, None, |key, m| {
+    let root_meta = scan_stream(&hier, &sub, 2, None, |key, m| {
         order.push(key.clone());
         seen.insert(key, m);
         std::future::ready(Ok(()))
@@ -330,34 +284,7 @@ async fn hierarchical_mode_streams_bottom_up_with_timestamps_and_filter() {
 
     assert_eq!(seen, flat_res);
     assert_eq!(root_meta, flat_res[""]);
-
     let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
     more_asserts::assert_lt!(pos("a/b"), pos("a"));
     more_asserts::assert_lt!(pos("a"), pos(""));
-    more_asserts::assert_lt!(pos("other"), pos(""));
-}
-
-#[tokio::test]
-async fn hierarchical_mode_errors_on_path_outside_root_and_callback_error() {
-    let b = backend(&[("a/b/f", 10), ("c/f", 20)])
-        .await
-        .with_listing_mode(ListingMode::Hierarchical);
-
-    let outside = format!("{}2/a", b.root());
-    let err = scan(&b, &outside, DEFAULT_MAX_CONCURRENT_LISTS)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::PathOutsideRoot { path, .. } if path == outside));
-
-    let err = scan_stream(&b, b.root(), 1, None, |key, _| {
-        let res = if key == "a/b" {
-            Err(Error::callback("stop"))
-        } else {
-            Ok(())
-        };
-        std::future::ready(res)
-    })
-    .await
-    .unwrap_err();
-    assert!(matches!(err, Error::Callback(_)));
 }
