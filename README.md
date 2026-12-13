@@ -34,13 +34,18 @@ config files.
 
 ```rust
 use opendal::{Operator, services::S3};
-use dir_metadata::{ObjectStorageBackend, scan};
+use dir_metadata::{ListingMode, ObjectStorageBackend, scan};
 
 let operator = Operator::new(S3::default().bucket("my-bucket").region("us-east-1"))?;
 let backend = ObjectStorageBackend::new(operator);
 // `backend.root()` is `s3://my-bucket`.
 let root = format!("{}/warehouse", backend.root());
 let dirs = scan(&backend, &root, 16).await?;
+
+// For buckets where a few deep sub-prefixes hold millions of objects,
+// switch to parallel hierarchical directory traversal via the worker pool:
+let hierarchical = backend.with_listing_mode(ListingMode::Hierarchical);
+let dirs = scan(&hierarchical, &root, 64).await?;
 ```
 
 ## Output
