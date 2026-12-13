@@ -18,6 +18,22 @@ mod timestamp_layer;
 
 use shard_stream::{ShardTask, entry_info, poll_shard};
 
+/// Strategy used by [`ObjectStorageBackend`] when scanning a directory tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListingMode {
+    /// Two-phase flat listing (default): shallow-lists `root` to discover
+    /// top-level prefixes, then streams each prefix concurrently with
+    /// `recursive(true)` (`ListObjectsV2` without a delimiter). Minimizes LIST
+    /// requests when a bucket has many small nested prefixes.
+    #[default]
+    Flat,
+    /// Parallel hierarchical traversal through the directory worker pool: lists
+    /// one `/`-delimited prefix at a time across up to `max_concurrent_lists`
+    /// concurrent workers. Avoids single-stream stalls when a few deep
+    /// sub-prefixes hold millions of objects.
+    Hierarchical,
+}
+
 /// Lists object storage through an OpenDAL [`Operator`], e.g. S3.
 ///
 /// Directories are `/`-delimited prefixes. Paths are URLs under
@@ -30,6 +46,8 @@ pub struct ObjectStorageBackend {
     root: String,
     /// Optional predicate deciding whether an entry (by full URL) is included.
     filter: Option<EntryFilter>,
+    /// Traversal strategy used by `scan` / `scan_stream`.
+    listing_mode: ListingMode,
 }
 
 impl fmt::Debug for ObjectStorageBackend {
@@ -37,6 +55,7 @@ impl fmt::Debug for ObjectStorageBackend {
         f.debug_struct("ObjectStorageBackend")
             .field("root", &self.root)
             .field("has_custom_filter", &self.filter.is_some())
+            .field("listing_mode", &self.listing_mode)
             .finish_non_exhaustive()
     }
 }
@@ -55,6 +74,7 @@ impl ObjectStorageBackend {
             operator,
             root,
             filter: None,
+            listing_mode: ListingMode::default(),
         }
     }
 
@@ -64,6 +84,20 @@ impl ObjectStorageBackend {
     pub fn with_filter(mut self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
         self.filter = Some(Arc::new(filter));
         self
+    }
+
+    /// Sets the [`ListingMode`] used by [`scan`](fn@crate::scan) and
+    /// [`scan_stream`](fn@crate::scan_stream).
+    ///
+    /// Defaults to [`ListingMode::Flat`].
+    pub fn with_listing_mode(mut self, mode: ListingMode) -> Self {
+        self.listing_mode = mode;
+        self
+    }
+
+    /// Returns the configured [`ListingMode`].
+    pub fn listing_mode(&self) -> ListingMode {
+        self.listing_mode
     }
 
     /// URL of the operator's root, e.g. `s3://bucket`. Directories passed to
@@ -120,22 +154,30 @@ impl Backend for ObjectStorageBackend {
         Ok(listing)
     }
 
-    /// Two-phase streaming scanner for object storage:
-    /// 1. Shallow non-recursive listing of `root` to discover top-level shards.
-    /// 2. Concurrent `recursive(true)` `ListObjectsV2` streams across shards,
-    ///    emitting completed directories bottom-up using an O(depth) prefix
-    ///    stack per active shard.
+    /// Streams directory metadata according to [`listing_mode`](Self::listing_mode):
+    /// - [`ListingMode::Flat`] (default): shallow non-recursive listing of
+    ///   `root` to discover top-level shards, then concurrent `recursive(true)`
+    ///   `ListObjectsV2` streams emitting directories bottom-up with an O(depth)
+    ///   prefix stack per active shard.
+    /// - [`ListingMode::Hierarchical`]: parallel `/`-delimited directory
+    ///   traversal via [`walk_tree_stream`](crate::scan::walk_tree_stream)
+    ///   across up to `max_concurrent_lists` concurrent workers.
     async fn scan_tree_stream<F, Fut>(
         &self,
         root: &str,
         max_concurrent_lists: usize,
-        _cache: Option<&dyn DirCache>,
+        cache: Option<&dyn DirCache>,
         mut on_dir: F,
     ) -> Result<DirMetadata>
     where
         F: FnMut(String, DirMetadata) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
+        if self.listing_mode == ListingMode::Hierarchical {
+            return crate::scan::walk_tree_stream(self, root, max_concurrent_lists, cache, on_dir)
+                .await;
+        }
+
         let root_prefix = self.operator_dir(root)?.trim_start_matches('/').to_owned();
         let top = self.list_dir(root).await?;
         let mut root_meta = top.files;

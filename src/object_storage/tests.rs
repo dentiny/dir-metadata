@@ -252,3 +252,39 @@ async fn size_percentiles_roll_up_across_prefixes() {
         })
     );
 }
+
+#[tokio::test]
+async fn hierarchical_mode_matches_flat_with_filter_and_streaming() {
+    let b = backend(&[
+        ("warehouse/a/b/c.parquet", 100),
+        ("warehouse/a/skip.tmp", 999),
+        ("warehouse/a/skip_dir/nested.parquet", 400),
+        ("warehouse/d.parquet", 20),
+        ("other/z", 999),
+    ])
+    .await
+    .with_filter(|url| !url.ends_with(".tmp") && !url.ends_with("/skip_dir"));
+
+    assert_eq!(b.listing_mode(), ListingMode::Flat);
+    let hier = b.clone().with_listing_mode(ListingMode::Hierarchical);
+    assert_eq!(hier.listing_mode(), ListingMode::Hierarchical);
+
+    let sub = format!("{}/warehouse/", b.root());
+    let flat_res = scan(&b, &sub, DEFAULT_MAX_CONCURRENT_LISTS).await.unwrap();
+
+    let mut order = Vec::new();
+    let mut seen = HashMap::new();
+    let root_meta = scan_stream(&hier, &sub, 2, None, |key, m| {
+        order.push(key.clone());
+        seen.insert(key, m);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(seen, flat_res);
+    assert_eq!(root_meta, flat_res[""]);
+    let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
+    more_asserts::assert_lt!(pos("a/b"), pos("a"));
+    more_asserts::assert_lt!(pos("a"), pos(""));
+}
