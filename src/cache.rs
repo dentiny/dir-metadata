@@ -3,6 +3,10 @@ use std::hash::BuildHasher;
 
 use crate::{DirMetadata, Listing};
 
+/// Lazily produced `(key, metadata)` entries returned by
+/// [`DirCache::descendants`].
+pub type Descendants<'a> = Box<dyn Iterator<Item = (String, DirMetadata)> + Send + 'a>;
+
 /// Cache of previously scanned directory metadata used for
 /// `modified_at`-based incremental subtree pruning.
 ///
@@ -28,11 +32,14 @@ pub trait DirCache: Sync {
     /// non-root entries when `prefix` is `""`).
     ///
     /// Called when `prefix` hits the cache so that the returned map or stream
-    /// still includes its cached descendants. Implementations should return
-    /// entries in bottom-up order (children before parents) to preserve
-    /// [`scan_stream`](crate::scan_stream)'s ordering guarantee.
-    fn descendants(&self, _prefix: &str) -> Vec<(String, DirMetadata)> {
-        Vec::new()
+    /// still includes its cached descendants. Entries are pulled one at a time
+    /// and passed on before the next is requested, so implementations backed by
+    /// a database can stream rows instead of loading the whole subtree.
+    /// Implementations should yield entries in bottom-up order (children before
+    /// parents) to preserve [`scan_stream`](crate::scan_stream)'s ordering
+    /// guarantee.
+    fn descendants<'a>(&'a self, _prefix: &'a str) -> Descendants<'a> {
+        Box::new(std::iter::empty())
     }
 }
 
@@ -41,7 +48,7 @@ impl<T: DirCache + ?Sized> DirCache for &T {
         (**self).get(key)
     }
 
-    fn descendants(&self, prefix: &str) -> Vec<(String, DirMetadata)> {
+    fn descendants<'a>(&'a self, prefix: &'a str) -> Descendants<'a> {
         (**self).descendants(prefix)
     }
 }
@@ -51,8 +58,8 @@ impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
         self.get(key).cloned()
     }
 
-    fn descendants(&self, prefix: &str) -> Vec<(String, DirMetadata)> {
-        let mut entries: Vec<(String, DirMetadata)> = self
+    fn descendants<'a>(&'a self, prefix: &'a str) -> Descendants<'a> {
+        let mut entries: Vec<(&String, &DirMetadata)> = self
             .iter()
             .filter(|(k, _)| {
                 if prefix.is_empty() {
@@ -62,11 +69,10 @@ impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
                         .is_some_and(|rest| rest.starts_with('/'))
                 }
             })
-            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         // Sort longest paths first so children always precede their parents.
-        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        entries
+        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        Box::new(entries.into_iter().map(|(k, v)| (k.clone(), v.clone())))
     }
 }
 
@@ -121,14 +127,14 @@ mod tests {
             ("other", meta(1, 1)),
         ]);
 
-        let under_root: Vec<String> = cache.descendants("").into_iter().map(|(k, _)| k).collect();
+        let under_root: Vec<String> = cache.descendants("").map(|(k, _)| k).collect();
         let pos = |k: &str| under_root.iter().position(|x| x == k).unwrap();
         more_asserts::assert_lt!(pos("a/b/c"), pos("a/b"));
         more_asserts::assert_lt!(pos("a/b"), pos("a"));
         more_asserts::assert_lt!(pos("a/d"), pos("a"));
         assert!(!under_root.iter().any(|k| k.is_empty()));
 
-        let under_a: Vec<String> = cache.descendants("a").into_iter().map(|(k, _)| k).collect();
+        let under_a: Vec<String> = cache.descendants("a").map(|(k, _)| k).collect();
         assert_eq!(under_a, vec!["a/b/c", "a/b", "a/d"]);
     }
 }
