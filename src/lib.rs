@@ -10,7 +10,7 @@ pub mod scan;
 mod test_utils;
 
 pub use backend::{Backend, Listing};
-pub use cache::{DirCache, ListingCache};
+pub use cache::{Descendants, DirCache, ListingCache};
 pub use error::{Error, Result};
 #[cfg(unix)]
 pub use local::LocalBackend;
