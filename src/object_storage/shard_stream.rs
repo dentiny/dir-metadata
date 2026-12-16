@@ -71,7 +71,9 @@ pub(super) struct ShardStream {
     operator: Operator,
     root_url: String,
     root_prefix: String,
-    lister: Lister,
+    shard_prefix: String,
+    /// Opened on the first [`next_completed`](Self::next_completed) call.
+    lister: Option<Lister>,
     filter: Option<EntryFilter>,
     /// Active nested `(key, meta)` stack; each entry is a strict prefix of the
     /// next.
@@ -85,30 +87,30 @@ pub(super) struct ShardStream {
 }
 
 impl ShardStream {
-    async fn open(
+    pub(super) fn new(
         operator: Operator,
         root_url: String,
         root_prefix: String,
-        shard_prefix: &str,
+        shard_prefix: String,
         shard_key: String,
         filter: Option<EntryFilter>,
-    ) -> Result<Self> {
-        let lister = operator.lister_with(shard_prefix).recursive(true).await?;
+    ) -> Self {
         let mut stack = Vec::new();
         if !shard_key.is_empty() {
             stack.push((shard_key, DirMetadata::default()));
         }
-        Ok(Self {
+        Self {
             operator,
             root_url,
             root_prefix,
-            lister,
+            shard_prefix,
+            lister: None,
             filter,
             stack,
             ready: VecDeque::new(),
             shard_total: DirMetadata::default(),
             eof: false,
-        })
+        }
     }
 
     fn pop_top(&mut self) {
@@ -141,7 +143,16 @@ impl ShardStream {
             if self.eof {
                 return Ok(None);
             }
-            match self.lister.try_next().await? {
+            let lister = match &mut self.lister {
+                Some(lister) => lister,
+                None => self.lister.insert(
+                    self.operator
+                        .lister_with(&self.shard_prefix)
+                        .recursive(true)
+                        .await?,
+                ),
+            };
+            match lister.try_next().await? {
                 Some(entry) => {
                     let Some(rel) = entry
                         .path()
@@ -194,42 +205,9 @@ impl ShardStream {
     }
 }
 
-pub(super) enum ShardTask {
-    Open {
-        operator: Operator,
-        root_url: String,
-        root_prefix: String,
-        shard_prefix: String,
-        shard_key: String,
-        filter: Option<EntryFilter>,
-    },
-    Next(ShardStream),
-}
-
 pub(super) async fn poll_shard(
-    task: ShardTask,
+    mut shard: ShardStream,
 ) -> Result<(ShardStream, Option<(String, DirMetadata)>)> {
-    let mut shard = match task {
-        ShardTask::Open {
-            operator,
-            root_url,
-            root_prefix,
-            shard_prefix,
-            shard_key,
-            filter,
-        } => {
-            ShardStream::open(
-                operator,
-                root_url,
-                root_prefix,
-                &shard_prefix,
-                shard_key,
-                filter,
-            )
-            .await?
-        }
-        ShardTask::Next(shard) => shard,
-    };
     let item = shard.next_completed().await?;
     Ok((shard, item))
 }

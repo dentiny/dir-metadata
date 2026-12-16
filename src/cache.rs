@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use crate::DirMetadata;
+use crate::{DirMetadata, Listing};
 
 /// Cache of previously scanned directory metadata used for
 /// `modified_at`-based incremental subtree pruning.
@@ -16,7 +16,9 @@ use crate::DirMetadata;
 /// subdirectories does not update ancestor `mtime`. Additionally, cross-directory
 /// hard-link deduplication only spans directories actually listed in the current
 /// run. Only enable this optimization when those heuristics are acceptable (for
-/// example, append-only or immutable dataset/checkpoint trees).
+/// example, append-only or immutable dataset/checkpoint trees). Otherwise,
+/// [`ListingCache`] still visits every directory and never misses entries
+/// added deep in an unchanged subtree.
 pub trait DirCache: Sync {
     /// Returns the previously cached metadata for `key` (a `/`-separated path
     /// relative to the scan root, or `""` for the root itself).
@@ -65,6 +67,41 @@ impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
         // Sort longest paths first so children always precede their parents.
         entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         entries
+    }
+}
+
+/// Cache of each directory's previous [`Listing`], used by
+/// [`scan_stream_with_listings`](crate::scan_stream_with_listings) for
+/// per-directory incremental scans.
+///
+/// When a directory's current `modified_at` matches its cached listing's
+/// `modified_at`, its direct entries have not been added, removed, or renamed,
+/// so the scan reuses the cached listing instead of calling
+/// [`Backend::list_dir`](crate::Backend::list_dir), and still descends into
+/// every subdirectory. This costs one `modified_at` query per directory instead
+/// of one per file, and unlike [`DirCache`] it never skips a subtree.
+///
+/// On POSIX filesystems, rewriting an existing file in place does not update
+/// its directory's `mtime`, so the file's cached size and timestamp go stale.
+/// Unless files are write-once, leave out listings of recently modified
+/// directories (e.g. by `files.latest_file_modified_at`) and periodically run a
+/// full scan. Hard links in reused directories are not deduplicated against the
+/// directories listed in the current run.
+pub trait ListingCache: Sync {
+    /// Returns the previously cached listing for `key` (a `/`-separated path
+    /// relative to the scan root, or `""` for the root itself).
+    fn get(&self, key: &str) -> Option<Listing>;
+}
+
+impl<T: ListingCache + ?Sized> ListingCache for &T {
+    fn get(&self, key: &str) -> Option<Listing> {
+        (**self).get(key)
+    }
+}
+
+impl<S: BuildHasher + Sync> ListingCache for HashMap<String, Listing, S> {
+    fn get(&self, key: &str) -> Option<Listing> {
+        self.get(key).cloned()
     }
 }
 

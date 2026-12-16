@@ -280,6 +280,68 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     );
 }
 
+async fn scan_listings(
+    backend: &impl Backend,
+    listings: &HashMap<String, Listing>,
+) -> (HashMap<String, DirMetadata>, HashMap<String, Listing>) {
+    let mut dirs = HashMap::new();
+    let mut next_listings = HashMap::new();
+    scan_stream_with_listings(
+        backend,
+        "/data",
+        DEFAULT_MAX_CONCURRENT_LISTS,
+        listings,
+        |key, meta| {
+            dirs.insert(key, meta);
+            std::future::ready(Ok(()))
+        },
+        |key, listing| {
+            next_listings.insert(key.to_owned(), listing.clone());
+        },
+    )
+    .await
+    .unwrap();
+    (dirs, next_listings)
+}
+
+#[tokio::test]
+async fn listing_cache_skips_unchanged_dirs_but_still_visits_their_subdirs() {
+    let dir = |subdirs: &[&str], files, mtime| Listing {
+        modified_at: Some(ts(mtime)),
+        ..listing(subdirs, files)
+    };
+    let entries = HashMap::from([
+        ("/data", dir(&["/data/a", "/data/c"], meta(1, 1), 100)),
+        ("/data/a", dir(&["/data/a/b"], meta(2, 1), 200)),
+        ("/data/a/b", dir(&[], meta(30, 1), 300)),
+        ("/data/c", dir(&[], meta(4, 1), 400)),
+    ]);
+    let initial = TrackingBackend::new(entries.clone());
+
+    let (first, listings) = scan_listings(&initial, &HashMap::new()).await;
+    assert_eq!(
+        initial.take_listed(),
+        vec!["/data", "/data/a", "/data/a/b", "/data/c"]
+    );
+
+    let (unchanged, reused) = scan_listings(&initial, &listings).await;
+    assert_eq!(unchanged, first);
+    assert_eq!(reused.len(), listings.len());
+    assert!(initial.take_listed().is_empty());
+
+    // A file added deep under `/data/a` leaves the `mtime` of `/data` and
+    // `/data/a` unchanged.
+    let mut updated_entries = entries;
+    updated_entries.insert("/data/a/b", dir(&[], meta(330, 2), 301));
+    let updated = TrackingBackend::new(updated_entries);
+
+    let (second, _) = scan_listings(&updated, &listings).await;
+    assert_eq!(updated.take_listed(), vec!["/data/a/b"]);
+    assert_eq!(second[""], meta_with_times(337, 5, None, Some(100)));
+    assert_eq!(second["a"], meta_with_times(332, 3, None, Some(200)));
+    assert_eq!(second["a/b"], meta_with_times(330, 2, None, Some(301)));
+}
+
 #[tokio::test]
 async fn scan_stream_emits_bottom_up_and_returns_root_meta() {
     let backend = FakeBackend(HashMap::from([

@@ -3,7 +3,7 @@ use std::future::Future;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::{Backend, DirCache, DirMetadata, Listing, Result};
+use crate::{Backend, DirCache, DirMetadata, Listing, ListingCache, Result};
 
 mod slab;
 #[cfg(test)]
@@ -69,9 +69,55 @@ where
         .await
 }
 
+/// Like [`scan_stream`], but reuses each directory's previous [`Listing`] from
+/// `listings` when its current `modified_at` is unchanged, instead of listing
+/// it again. Every subdirectory is still visited, so entries added anywhere in
+/// the tree are picked up.
+///
+/// `on_listing` receives the listing of every directory, reused or fresh, so
+/// callers can persist them as the [`ListingCache`] of the next scan.
+///
+/// Always walks the tree one directory at a time with [`Backend::list_dir`],
+/// ignoring any [`Backend::scan_tree_stream`] override. See [`ListingCache`]
+/// for POSIX `mtime` caveats.
+pub async fn scan_stream_with_listings<B, F, Fut, L>(
+    backend: &B,
+    root: &str,
+    max_concurrent_lists: usize,
+    listings: &dyn ListingCache,
+    on_dir: F,
+    on_listing: L,
+) -> Result<DirMetadata>
+where
+    B: Backend,
+    F: FnMut(String, DirMetadata) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    L: FnMut(&str, &Listing) + Send,
+{
+    walk_tree(
+        backend,
+        root,
+        max_concurrent_lists,
+        Reuse::Listings(listings),
+        on_dir,
+        on_listing,
+    )
+    .await
+}
+
 enum VisitOutcome {
     Cached(DirMetadata),
     Listed(Listing),
+}
+
+/// What a walk reuses from a previous scan.
+#[derive(Clone, Copy)]
+enum Reuse<'a> {
+    Nothing,
+    /// Whole subtrees whose root `modified_at` is unchanged.
+    Subtrees(&'a dyn DirCache),
+    /// Direct listings of directories whose `modified_at` is unchanged.
+    Listings(&'a dyn ListingCache),
 }
 
 /// Generic bounded-concurrency iterative tree walker that streams completed
@@ -81,14 +127,36 @@ pub(crate) async fn walk_tree_stream<B, F, Fut>(
     root: &str,
     max_concurrent_lists: usize,
     cache: Option<&dyn DirCache>,
-    mut on_dir: F,
+    on_dir: F,
 ) -> Result<DirMetadata>
 where
     B: Backend,
     F: FnMut(String, DirMetadata) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let reuse = cache.map_or(Reuse::Nothing, Reuse::Subtrees);
+    walk_tree(backend, root, max_concurrent_lists, reuse, on_dir, |_, _| {}).await
+}
+
+async fn walk_tree<B, F, Fut, L>(
+    backend: &B,
+    root: &str,
+    max_concurrent_lists: usize,
+    reuse: Reuse<'_>,
+    mut on_dir: F,
+    mut on_listing: L,
+) -> Result<DirMetadata>
+where
+    B: Backend,
+    F: FnMut(String, DirMetadata) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    L: FnMut(&str, &Listing),
+{
     let max_conc = max_concurrent_lists.max(1);
+    let subtree_cache = match reuse {
+        Reuse::Subtrees(cache) => Some(cache),
+        _ => None,
+    };
     let mut state = WalkState::new(root.to_owned());
     let mut in_flight = FuturesUnordered::new();
 
@@ -98,12 +166,24 @@ where
                 break;
             };
             in_flight.push(async move {
-                if let Some(cache) = cache
-                    && let Some(cached) = cache.get(&dir.key)
-                    && cached.modified_at.is_some()
-                    && backend.dir_modified_at(&dir.path).await? == cached.modified_at
-                {
-                    return Result::Ok((dir, VisitOutcome::Cached(cached)));
+                match reuse {
+                    Reuse::Subtrees(cache) => {
+                        if let Some(cached) = cache.get(&dir.key)
+                            && cached.modified_at.is_some()
+                            && backend.dir_modified_at(&dir.path).await? == cached.modified_at
+                        {
+                            return Result::Ok((dir, VisitOutcome::Cached(cached)));
+                        }
+                    }
+                    Reuse::Listings(listings) => {
+                        if let Some(cached) = listings.get(&dir.key)
+                            && cached.modified_at.is_some()
+                            && backend.dir_modified_at(&dir.path).await? == cached.modified_at
+                        {
+                            return Result::Ok((dir, VisitOutcome::Listed(cached)));
+                        }
+                    }
+                    Reuse::Nothing => {}
                 }
                 let listing = backend.list_dir(&dir.path).await?;
                 Result::Ok((dir, VisitOutcome::Listed(listing)))
@@ -115,9 +195,14 @@ where
         let (dir, outcome) = res?;
         let ready = match outcome {
             VisitOutcome::Cached(cached) => {
-                state.record_cached(dir, cached, cache, &mut on_dir).await?
+                state
+                    .record_cached(dir, cached, subtree_cache, &mut on_dir)
+                    .await?
             }
-            VisitOutcome::Listed(listing) => state.record_listing(dir, listing),
+            VisitOutcome::Listed(listing) => {
+                on_listing(&dir.key, &listing);
+                state.record_listing(dir, listing)
+            }
         };
         if let Some(id) = ready {
             state.propagate_up(id, &mut on_dir).await?;

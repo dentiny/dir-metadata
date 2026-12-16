@@ -16,7 +16,7 @@ mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
-use shard_stream::{ShardTask, entry_info, poll_shard};
+use shard_stream::{ShardStream, entry_info, poll_shard};
 
 /// Strategy used by [`ObjectStorageBackend`] when scanning a directory tree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -202,14 +202,14 @@ impl Backend for ObjectStorageBackend {
                 let Some((shard_prefix, shard_key)) = pending_shards.pop_front() else {
                     break;
                 };
-                in_flight.push(poll_shard(ShardTask::Open {
-                    operator: self.operator.clone(),
-                    root_url: self.root.clone(),
-                    root_prefix: root_prefix.clone(),
+                in_flight.push(poll_shard(ShardStream::new(
+                    self.operator.clone(),
+                    self.root.clone(),
+                    root_prefix.clone(),
                     shard_prefix,
                     shard_key,
-                    filter: self.filter.clone(),
-                }));
+                    self.filter.clone(),
+                )));
             }
 
             let Some(res) = in_flight.next().await else {
@@ -219,7 +219,7 @@ impl Backend for ObjectStorageBackend {
             match item {
                 Some((key, meta)) => {
                     on_dir(key, meta).await?;
-                    in_flight.push(poll_shard(ShardTask::Next(shard)));
+                    in_flight.push(poll_shard(shard));
                 }
                 None => {
                     root_meta += shard.shard_total;
