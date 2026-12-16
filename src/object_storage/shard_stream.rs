@@ -194,6 +194,9 @@ impl ShardStream {
     }
 }
 
+// Boxing `ShardStream` would not shrink anything: `poll_shard`'s future holds
+// one inline across `next_completed().await` regardless.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ShardTask {
     Open {
         operator: Operator,
