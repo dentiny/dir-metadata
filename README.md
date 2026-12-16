@@ -149,6 +149,47 @@ removed, or renamed (not when existing file contents or nested subdirectories
 are modified), so use this optimization only when that heuristic fits your
 workload.
 
+### Per-directory listing cache
+
+`scan_stream_with_listings` still visits every directory, but reuses a
+directory's previous `Listing` (its direct files and subdirectories) when its
+`mtime` is unchanged, so an unchanged directory costs one `stat` instead of a
+`readdir` plus one `stat` per file. Files added anywhere in the tree are picked
+up. Persist the listings passed to `on_listing` and pass them back next time:
+
+```rust
+use std::collections::HashMap;
+
+use dir_metadata::{
+    DEFAULT_MAX_CONCURRENT_LISTS, Listing, LocalBackend, scan_stream_with_listings,
+};
+
+let mut listings: HashMap<String, Listing> = HashMap::new();
+for _ in 0..2 {
+    let mut next = HashMap::new();
+    scan_stream_with_listings(
+        &LocalBackend::new(),
+        "/data",
+        DEFAULT_MAX_CONCURRENT_LISTS,
+        &listings,
+        |dir, meta| async move {
+            println!("{dir:?}: {} bytes", meta.total_size);
+            Ok(())
+        },
+        |dir, listing| {
+            next.insert(dir.to_owned(), listing.clone());
+        },
+    )
+    .await?;
+    listings = next;
+}
+```
+
+Rewriting an existing file in place does not change its directory's `mtime`,
+so its cached size goes stale. Unless files are write-once, drop listings of
+recently modified directories before reusing them and periodically scan
+without a cache.
+
 ## Streaming results
 
 For very large directory trees where holding the entire `HashMap` in memory is
