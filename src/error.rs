@@ -35,6 +35,11 @@ pub enum Error {
         /// The operator's root, e.g. `s3://bucket`.
         root: String,
     },
+    /// Bytes passed to
+    /// [`DirMetadata::set_size_sketch_bytes`](crate::DirMetadata::set_size_sketch_bytes)
+    /// are not a serialized file size sketch.
+    #[error("invalid file size sketch: {0}")]
+    InvalidSizeSketch(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Traversal was stopped by an error returned from a streaming callback.
     #[error("callback error: {0}")]
     Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
