@@ -4,6 +4,8 @@ use std::time::SystemTime;
 use datasketches::common::SearchCriteria;
 use datasketches::kll::KllSketch;
 
+use crate::{Error, Result};
+
 /// File size percentiles (in bytes) for a directory's recursive contents.
 ///
 /// Computed from an internal mergeable KLL sketch (Apache DataSketches).
@@ -52,8 +54,17 @@ pub struct DirMetadata {
     pub latest_file_modified_at: Option<SystemTime>,
     /// Internal KLL sketch tracking the recursive file size distribution.
     /// Lazily allocated on the first recorded file so empty directories incur
-    /// no heap allocation.
-    size_sketch: Option<KllSketch<u64>>,
+    /// no heap allocation. Items are `i64` because datasketches can only
+    /// serialize `i64` integer sketches; sizes are clamped to `i64::MAX`.
+    size_sketch: Option<KllSketch<i64>>,
+}
+
+fn sketch_item(size: u64) -> i64 {
+    i64::try_from(size).unwrap_or(i64::MAX)
+}
+
+fn file_size(item: i64) -> u64 {
+    u64::try_from(item).unwrap_or(0)
 }
 
 impl PartialEq for DirMetadata {
@@ -90,7 +101,7 @@ impl DirMetadata {
         self.file_count += 1;
         self.size_sketch
             .get_or_insert_with(KllSketch::default)
-            .update(size);
+            .update(sketch_item(size));
     }
 
     /// Records a single file with optional creation and modification
@@ -113,6 +124,24 @@ impl DirMetadata {
             merge_opt(self.latest_file_modified_at, modified_at, Ord::max);
     }
 
+    /// Serializes the internal file size distribution, or returns `None` if
+    /// no files were recorded. Restore it with
+    /// [`set_size_sketch_bytes`](Self::set_size_sketch_bytes), e.g. to persist
+    /// a [`ListingCache`](crate::ListingCache) between scans.
+    pub fn size_sketch_bytes(&self) -> Option<Vec<u8>> {
+        self.size_sketch.as_ref().map(KllSketch::serialize)
+    }
+
+    /// Replaces the internal file size distribution with one serialized by
+    /// [`size_sketch_bytes`](Self::size_sketch_bytes). Other fields are left
+    /// unchanged.
+    pub fn set_size_sketch_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let sketch =
+            KllSketch::deserialize(bytes).map_err(|e| Error::InvalidSizeSketch(e.into()))?;
+        self.size_sketch = Some(sketch);
+        Ok(())
+    }
+
     /// Returns P50, P75, P90, P99, and P100 file sizes (in bytes) across all
     /// files under this directory, or `None` if no files were recorded.
     pub fn size_percentiles(&self) -> Option<SizePercentiles> {
@@ -121,11 +150,11 @@ impl DirMetadata {
             .quantiles(&[0.50, 0.75, 0.90, 0.99, 1.0], SearchCriteria::Inclusive)
             .expect("valid quantile ranks")?;
         Some(SizePercentiles {
-            p50: qs[0],
-            p75: qs[1],
-            p90: qs[2],
-            p99: qs[3],
-            p100: qs[4],
+            p50: file_size(qs[0]),
+            p75: file_size(qs[1]),
+            p90: file_size(qs[2]),
+            p99: file_size(qs[3]),
+            p100: file_size(qs[4]),
         })
     }
 
@@ -137,6 +166,7 @@ impl DirMetadata {
             .quantile(rank, SearchCriteria::Inclusive)
             .ok()
             .flatten()
+            .map(file_size)
     }
 
     /// Returns the 50th percentile (median) file size in bytes, if any files
@@ -166,7 +196,11 @@ impl DirMetadata {
     /// Returns the 100th percentile (exact maximum) file size in bytes, if any
     /// files were recorded.
     pub fn p100(&self) -> Option<u64> {
-        self.size_sketch.as_ref()?.max_item().copied()
+        self.size_sketch
+            .as_ref()?
+            .max_item()
+            .copied()
+            .map(file_size)
     }
 }
 
@@ -284,6 +318,30 @@ mod tests {
         assert_eq!(empty.modified_at, Some(ts(500)));
         assert_eq!(empty.oldest_file_modified_at, Some(ts(150)));
         assert_eq!(empty.latest_file_modified_at, Some(ts(450)));
+    }
+
+    #[test]
+    fn size_sketch_bytes_round_trip() {
+        let mut m = DirMetadata::default();
+        assert_eq!(m.size_sketch_bytes(), None);
+        for size in 1..=1000 {
+            m.add_file(size);
+        }
+        let bytes = m.size_sketch_bytes().unwrap();
+
+        let mut restored = DirMetadata {
+            total_size: m.total_size,
+            file_count: m.file_count,
+            ..DirMetadata::default()
+        };
+        restored.set_size_sketch_bytes(&bytes).unwrap();
+        assert_eq!(restored, m);
+
+        assert!(matches!(
+            restored.set_size_sketch_bytes(&[1, 2, 3]),
+            Err(Error::InvalidSizeSketch(_))
+        ));
+        assert_eq!(restored, m);
     }
 
     #[test]
