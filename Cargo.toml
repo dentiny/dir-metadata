@@ -1,6 +1,6 @@
 [package]
 name = "dir-metadata"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.86"
 description = "Get metadata (size, file count, timestamps) of directories, either for filesystem or object storage."
