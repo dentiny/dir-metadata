@@ -63,7 +63,7 @@ fn list_dir_sync(
     seen_files: &Mutex<HashSet<(u64, u64)>>,
     filter: Option<&EntryFilter>,
 ) -> Result<Listing> {
-    let dir_meta = fs::metadata(dir).map_err(io_error(dir))?;
+    let dir_meta = fs::metadata(dir).map_err(|e| io_error(dir, e))?;
     let mut listing = Listing {
         created_at: dir_meta.created().ok(),
         modified_at: dir_meta.modified().ok(),
@@ -71,23 +71,35 @@ fn list_dir_sync(
     };
     let mut hardlinked = Vec::new();
 
-    for entry in fs::read_dir(dir).map_err(io_error(dir))? {
-        let entry = entry.map_err(io_error(dir))?;
-        let path = entry.path();
-        let included = match filter {
-            Some(f) => path.to_str().is_some_and(|s| f(s)),
-            None => !entry.file_name().as_encoded_bytes().starts_with(b"."),
+    for entry in fs::read_dir(dir).map_err(|e| io_error(dir, e))? {
+        let entry = entry.map_err(|e| io_error(dir, e))?;
+        let path = match filter {
+            Some(f) => {
+                let path = entry.path();
+                if !path.to_str().is_some_and(|s| f(s)) {
+                    continue;
+                }
+                Some(path)
+            }
+            None => {
+                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                None
+            }
         };
-        if !included {
-            continue;
-        }
         // `DirEntry::file_type` uses `d_type` when available (no extra syscall)
         // and never follows symlinks.
-        let file_type = entry.file_type().map_err(io_error(&path))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| io_error(path.clone().unwrap_or_else(|| entry.path()), e))?;
         if file_type.is_dir() {
+            let path = path.unwrap_or_else(|| entry.path());
             listing.subdirs.push(path_to_string(path)?);
         } else if file_type.is_file() {
-            let meta = entry.metadata().map_err(io_error(&path))?;
+            let meta = entry
+                .metadata()
+                .map_err(|e| io_error(path.unwrap_or_else(|| entry.path()), e))?;
             let modified_at = meta.modified().ok();
             if meta.nlink() > 1 {
                 hardlinked.push(((meta.dev(), meta.ino()), meta.len(), modified_at));
@@ -114,7 +126,7 @@ impl Backend for LocalBackend {
     async fn dir_modified_at(&self, dir: &str) -> Result<Option<SystemTime>> {
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || {
-            let meta = fs::metadata(&dir).map_err(io_error(&dir))?;
+            let meta = fs::metadata(&dir).map_err(|e| io_error(dir, e))?;
             Ok(meta.modified().ok())
         })
         .await

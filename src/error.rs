@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Result type of this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -53,10 +53,12 @@ impl Error {
     }
 }
 
-/// Returns a closure for `map_err` that wraps an I/O error on `path`.
-pub(crate) fn io_error(path: impl AsRef<Path>) -> impl FnOnce(std::io::Error) -> Error {
-    let path = path.as_ref().to_owned();
-    move |source| Error::Io { path, source }
+/// Wraps an I/O error with the path that failed.
+pub(crate) fn io_error(path: impl Into<PathBuf>, source: std::io::Error) -> Error {
+    Error::Io {
+        path: path.into(),
+        source,
+    }
 }
 
 /// Converts a local path into a result key, failing if it isn't UTF-8.
