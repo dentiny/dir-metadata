@@ -11,7 +11,7 @@ it.
 
 ```toml
 [dependencies]
-dir-metadata = "0.4"
+dir-metadata = "0.5"
 ```
 
 ### Local filesystem
