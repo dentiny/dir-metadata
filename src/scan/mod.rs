@@ -74,13 +74,16 @@ where
 /// it again. Every subdirectory is still visited, so entries added anywhere in
 /// the tree are picked up.
 ///
-/// `on_listing` receives the listing of every directory, reused or fresh, so
-/// callers can persist them as the [`ListingCache`] of the next scan.
+/// `on_listing` receives the listing of every directory, reused or fresh, as
+/// soon as it is known. Whatever it returns is held until the directory's
+/// subtree completes and then passed to `on_dir` with the directory's final
+/// [`DirMetadata`], so callers can persist each listing alongside its stats as
+/// the [`ListingCache`] of the next scan.
 ///
 /// Always walks the tree one directory at a time with [`Backend::list_dir`],
 /// ignoring any [`Backend::scan_tree_stream`] override. See [`ListingCache`]
 /// for POSIX `mtime` caveats.
-pub async fn scan_stream_with_listings<B, F, Fut, L>(
+pub async fn scan_stream_with_listings<B, F, Fut, L, T>(
     backend: &B,
     root: &str,
     max_concurrent_lists: usize,
@@ -90,9 +93,10 @@ pub async fn scan_stream_with_listings<B, F, Fut, L>(
 ) -> Result<DirMetadata>
 where
     B: Backend,
-    F: FnMut(String, DirMetadata) -> Fut + Send,
+    F: FnMut(String, DirMetadata, T) -> Fut + Send,
     Fut: Future<Output = Result<()>> + Send,
-    L: FnMut(&str, &Listing) + Send,
+    L: FnMut(&str, &Listing) -> T + Send,
+    T: Default + Send,
 {
     walk_tree(
         backend,
@@ -127,7 +131,7 @@ pub(crate) async fn walk_tree_stream<B, F, Fut>(
     root: &str,
     max_concurrent_lists: usize,
     cache: Option<&dyn DirCache>,
-    on_dir: F,
+    mut on_dir: F,
 ) -> Result<DirMetadata>
 where
     B: Backend,
@@ -135,10 +139,18 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let reuse = cache.map_or(Reuse::Nothing, Reuse::Subtrees);
-    walk_tree(backend, root, max_concurrent_lists, reuse, on_dir, |_, _| {}).await
+    walk_tree(
+        backend,
+        root,
+        max_concurrent_lists,
+        reuse,
+        |key, meta, ()| on_dir(key, meta),
+        |_, _| {},
+    )
+    .await
 }
 
-async fn walk_tree<B, F, Fut, L>(
+async fn walk_tree<B, F, Fut, L, T>(
     backend: &B,
     root: &str,
     max_concurrent_lists: usize,
@@ -148,9 +160,10 @@ async fn walk_tree<B, F, Fut, L>(
 ) -> Result<DirMetadata>
 where
     B: Backend,
-    F: FnMut(String, DirMetadata) -> Fut,
+    F: FnMut(String, DirMetadata, T) -> Fut,
     Fut: Future<Output = Result<()>>,
-    L: FnMut(&str, &Listing),
+    L: FnMut(&str, &Listing) -> T,
+    T: Default,
 {
     let max_conc = max_concurrent_lists.max(1);
     let subtree_cache = match reuse {
@@ -200,8 +213,8 @@ where
                     .await?
             }
             VisitOutcome::Listed(listing) => {
-                on_listing(&dir.key, &listing);
-                state.record_listing(dir, listing)
+                let attached = on_listing(&dir.key, &listing);
+                state.record_listing(dir, listing, attached)
             }
         };
         if let Some(id) = ready {

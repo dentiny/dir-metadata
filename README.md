@@ -155,7 +155,9 @@ workload.
 directory's previous `Listing` (its direct files and subdirectories) when its
 `mtime` is unchanged, so an unchanged directory costs one `stat` instead of a
 `readdir` plus one `stat` per file. Files added anywhere in the tree are picked
-up. Persist the listings passed to `on_listing` and pass them back next time:
+up. `on_listing` sees each directory's listing as soon as it is known, and what
+it returns reaches `on_dir` together with the directory's final metadata, so
+both can be persisted in one place and passed back next time:
 
 ```rust
 use std::collections::HashMap;
@@ -172,13 +174,12 @@ for _ in 0..2 {
         "/data",
         DEFAULT_MAX_CONCURRENT_LISTS,
         &listings,
-        |dir, meta| async move {
+        |dir: String, meta, listing| {
             println!("{dir:?}: {} bytes", meta.total_size);
-            Ok(())
+            next.insert(dir, listing);
+            async { Ok(()) }
         },
-        |dir, listing| {
-            next.insert(dir.to_owned(), listing.clone());
-        },
+        |_, listing| listing.clone(),
     )
     .await?;
     listings = next;

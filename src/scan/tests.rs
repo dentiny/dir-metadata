@@ -291,13 +291,12 @@ async fn scan_listings(
         "/data",
         DEFAULT_MAX_CONCURRENT_LISTS,
         listings,
-        |key, meta| {
+        |key: String, meta, listing| {
+            next_listings.insert(key.clone(), listing);
             dirs.insert(key, meta);
             std::future::ready(Ok(()))
         },
-        |key, listing| {
-            next_listings.insert(key.to_owned(), listing.clone());
-        },
+        |_, listing| listing.clone(),
     )
     .await
     .unwrap();

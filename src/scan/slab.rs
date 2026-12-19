@@ -6,7 +6,7 @@ use crate::{DirCache, DirMetadata, Listing, Result};
 /// In-flight state of a directory whose subtree has not yet finished.
 ///
 /// Stored in [`NodeSlab`] and freed immediately once its subtree completes.
-struct DirNode {
+struct DirNode<T> {
     /// Index of the parent directory node in [`NodeSlab`] for bottom-up
     /// roll-up (`None` only for the root directory `""`).
     parent: Option<usize>,
@@ -18,16 +18,19 @@ struct DirNode {
     /// to decide when the current directory and its entire subtree have been
     /// iterated through (reaches `0`) so the node can be emitted and freed.
     remaining_children: usize,
+    /// What `on_listing` returned for this directory, handed to `on_dir` with
+    /// its final metadata; `T::default()` until the directory is listed.
+    attached: T,
 }
 
 #[derive(Default)]
-struct NodeSlab {
-    slots: Vec<Option<DirNode>>,
+struct NodeSlab<T> {
+    slots: Vec<Option<DirNode<T>>>,
     free: Vec<usize>,
 }
 
-impl NodeSlab {
-    fn insert(&mut self, node: DirNode) -> usize {
+impl<T> NodeSlab<T> {
+    fn insert(&mut self, node: DirNode<T>) -> usize {
         match self.free.pop() {
             Some(id) => {
                 self.slots[id] = Some(node);
@@ -40,11 +43,11 @@ impl NodeSlab {
         }
     }
 
-    fn get_mut(&mut self, id: usize) -> &mut DirNode {
+    fn get_mut(&mut self, id: usize) -> &mut DirNode<T> {
         self.slots[id].as_mut().expect("live node")
     }
 
-    fn remove(&mut self, id: usize) -> DirNode {
+    fn remove(&mut self, id: usize) -> DirNode<T> {
         self.free.push(id);
         self.slots[id].take().expect("live node")
     }
@@ -64,13 +67,13 @@ fn join_key(parent_key: &str, name: &str) -> String {
     }
 }
 
-pub(super) struct WalkState {
-    slab: NodeSlab,
+pub(super) struct WalkState<T> {
+    slab: NodeSlab<T>,
     pub(super) stack: Vec<PendingDir>,
     pub(super) root_meta: Option<DirMetadata>,
 }
 
-impl WalkState {
+impl<T: Default> WalkState<T> {
     pub(super) fn new(root: String) -> Self {
         let mut slab = NodeSlab::default();
         let root_id = slab.insert(DirNode {
@@ -80,6 +83,7 @@ impl WalkState {
             own_created_at: None,
             own_modified_at: None,
             remaining_children: 1,
+            attached: T::default(),
         });
         Self {
             slab,
@@ -92,8 +96,14 @@ impl WalkState {
         }
     }
 
-    pub(super) fn record_listing(&mut self, dir: PendingDir, listing: Listing) -> Option<usize> {
+    pub(super) fn record_listing(
+        &mut self,
+        dir: PendingDir,
+        listing: Listing,
+        attached: T,
+    ) -> Option<usize> {
         let node = self.slab.get_mut(dir.target_idx);
+        node.attached = attached;
         node.meta += listing.files;
         node.own_created_at = listing.created_at;
         node.own_modified_at = listing.modified_at;
@@ -110,6 +120,7 @@ impl WalkState {
                 own_created_at: None,
                 own_modified_at: None,
                 remaining_children: 1,
+                attached: T::default(),
             });
             self.stack.push(PendingDir {
                 target_idx: child_id,
@@ -129,7 +140,7 @@ impl WalkState {
         on_dir: &mut F,
     ) -> Result<Option<usize>>
     where
-        F: FnMut(String, DirMetadata) -> Fut,
+        F: FnMut(String, DirMetadata, T) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let node = self.slab.get_mut(dir.target_idx);
@@ -141,7 +152,7 @@ impl WalkState {
 
         if let Some(cache) = cache {
             for (desc_key, desc_meta) in cache.descendants(&dir.key) {
-                on_dir(desc_key, desc_meta).await?;
+                on_dir(desc_key, desc_meta, T::default()).await?;
             }
         }
         Ok(ready)
@@ -149,7 +160,7 @@ impl WalkState {
 
     pub(super) async fn propagate_up<F, Fut>(&mut self, mut id: usize, on_dir: &mut F) -> Result<()>
     where
-        F: FnMut(String, DirMetadata) -> Fut,
+        F: FnMut(String, DirMetadata, T) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         loop {
@@ -160,7 +171,7 @@ impl WalkState {
             final_meta.modified_at = node.own_modified_at.or(final_meta.modified_at);
             match node.parent {
                 Some(p) => {
-                    on_dir(node.key, final_meta).await?;
+                    on_dir(node.key, final_meta, node.attached).await?;
                     let parent = self.slab.get_mut(p);
                     parent.meta += raw_meta;
                     parent.remaining_children -= 1;
@@ -170,7 +181,7 @@ impl WalkState {
                     id = p;
                 }
                 None => {
-                    on_dir(node.key, final_meta.clone()).await?;
+                    on_dir(node.key, final_meta.clone(), node.attached).await?;
                     self.root_meta = Some(final_meta);
                     break;
                 }
