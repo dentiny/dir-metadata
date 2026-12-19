@@ -206,19 +206,18 @@ where
             break;
         };
         let (dir, outcome) = res?;
-        let ready = match outcome {
+        match outcome {
             VisitOutcome::Cached(cached) => {
                 state
                     .record_cached(dir, cached, subtree_cache, &mut on_dir)
-                    .await?
+                    .await?;
             }
             VisitOutcome::Listed(listing) => {
                 let attached = on_listing(&dir.key, &listing);
-                state.record_listing(dir, listing, attached)
+                state
+                    .record_listing(dir, listing, attached, &mut on_dir)
+                    .await?;
             }
-        };
-        if let Some(id) = ready {
-            state.propagate_up(id, &mut on_dir).await?;
         }
     }
 
