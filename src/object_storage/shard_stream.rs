@@ -62,7 +62,7 @@ fn ancestor_prefixes(dir_path: &str) -> impl Iterator<Item = &str> {
         .chain((!dir_path.is_empty()).then_some(dir_path))
 }
 
-/// Streaming state for a single top-level shard prefix.
+/// Streaming state for a single shard prefix at any depth under `root`.
 ///
 /// Exploits lexicographical ordering of object storage listings (e.g. S3
 /// `ListObjectsV2`) to emit completed directories bottom-up as soon as the
@@ -72,6 +72,10 @@ pub(super) struct ShardStream {
     root_url: String,
     root_prefix: String,
     shard_prefix: String,
+    /// Number of ancestor components above this shard's key (`0` for depth-1
+    /// shards like `"a"`, `1` for `"a/b"`, etc.) so `advance_stack` skips
+    /// ancestors owned by the parent discovery tree.
+    base_depth: usize,
     /// Opened on the first [`next_completed`](Self::next_completed) call.
     lister: Option<Lister>,
     filter: Option<EntryFilter>,
@@ -80,8 +84,8 @@ pub(super) struct ShardStream {
     stack: Vec<(String, DirMetadata)>,
     /// Completed directories popped from `stack` and ready to emit bottom-up.
     ready: VecDeque<(String, DirMetadata)>,
-    /// Total metadata across all objects in this shard, rolled into root once
-    /// the shard completes.
+    /// Total metadata across all objects in this shard, rolled into its parent
+    /// node once the shard completes.
     pub(super) shard_total: DirMetadata,
     eof: bool,
 }
@@ -95,6 +99,7 @@ impl ShardStream {
         shard_key: String,
         filter: Option<EntryFilter>,
     ) -> Self {
+        let base_depth = shard_key.matches('/').count();
         let mut stack = Vec::new();
         if !shard_key.is_empty() {
             stack.push((shard_key, DirMetadata::default()));
@@ -104,6 +109,7 @@ impl ShardStream {
             root_url,
             root_prefix,
             shard_prefix,
+            base_depth,
             lister: None,
             filter,
             stack,
@@ -129,13 +135,13 @@ impl ShardStream {
             }
             self.pop_top();
         }
-        let existing = self.stack.len();
+        let existing = self.base_depth + self.stack.len();
         for prefix in ancestor_prefixes(dir_path).skip(existing) {
             self.stack.push((prefix.to_owned(), DirMetadata::default()));
         }
     }
 
-    async fn next_completed(&mut self) -> Result<Option<(String, DirMetadata)>> {
+    pub(super) async fn next_completed(&mut self) -> Result<Option<(String, DirMetadata)>> {
         loop {
             if let Some(done) = self.ready.pop_front() {
                 return Ok(Some(done));
@@ -203,11 +209,4 @@ impl ShardStream {
             }
         }
     }
-}
-
-pub(super) async fn poll_shard(
-    mut shard: ShardStream,
-) -> Result<(ShardStream, Option<(String, DirMetadata)>)> {
-    let item = shard.next_completed().await?;
-    Ok((shard, item))
 }
