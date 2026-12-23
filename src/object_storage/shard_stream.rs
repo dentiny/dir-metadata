@@ -30,19 +30,26 @@ impl EntryInfo {
 }
 
 /// Services like S3 report size and last-modified time when listing;
-/// others only report them on stat.
-pub(super) async fn entry_info(operator: &Operator, entry: &Entry) -> Result<EntryInfo> {
+/// others only report them on stat. Returns `Ok(None)` if the object
+/// disappeared between listing and `stat`.
+pub(super) async fn entry_info(operator: &Operator, entry: &Entry) -> Result<Option<EntryInfo>> {
     let owned;
     let meta = if entry.metadata().is_file() {
         entry.metadata()
     } else {
-        owned = operator.stat(entry.path()).await?;
-        &owned
+        match operator.stat(entry.path()).await {
+            Ok(meta) => {
+                owned = meta;
+                &owned
+            }
+            Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
     };
-    Ok(EntryInfo {
+    Ok(Some(EntryInfo {
         size: meta.content_length(),
         last_modified: meta.last_modified().map(SystemTime::from),
-    })
+    }))
 }
 
 /// Returns whether `dir_path` is equal to or nested under `prefix`.
@@ -188,7 +195,9 @@ impl ShardStream {
                     let dir_path = rel.rsplit_once('/').map_or("", |(d, _)| d);
                     self.advance_stack(dir_path);
 
-                    let info = entry_info(&self.operator, &entry).await?;
+                    let Some(info) = entry_info(&self.operator, &entry).await? else {
+                        continue;
+                    };
                     info.add_to(&mut self.shard_total);
                     if let Some((_, top_meta)) = self.stack.last_mut() {
                         info.add_to(top_meta);

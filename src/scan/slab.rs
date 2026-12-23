@@ -64,6 +64,12 @@ pub(super) struct PendingDir {
     pub(super) path: String,
 }
 
+impl PendingDir {
+    pub(super) fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+}
+
 fn join_key(parent_key: &str, name: &str) -> String {
     if parent_key.is_empty() {
         name.to_owned()
@@ -170,6 +176,27 @@ impl<T: Default> WalkState<T> {
             on_dir,
         )
         .await
+    }
+
+    pub(super) async fn record_vanished<F, Fut>(
+        &mut self,
+        dir: PendingDir,
+        on_dir: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(String, DirMetadata, T) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let Some(p) = dir.parent else {
+            return Ok(());
+        };
+        let parent = self.slab.get_mut(p);
+        parent.remaining_children -= 1;
+        if parent.remaining_children == 0 {
+            let node = self.slab.remove(p);
+            self.emit_and_propagate(node, on_dir).await?;
+        }
+        Ok(())
     }
 
     async fn emit_and_propagate<F, Fut>(

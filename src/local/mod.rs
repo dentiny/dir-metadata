@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::backend::EntryFilter;
-use crate::error::{io_error, path_to_string};
+use crate::error::{io_error, is_vanished_io_error, path_to_string};
 use crate::{Backend, Listing, Result};
 
 #[cfg(test)]
@@ -16,10 +16,11 @@ mod tests;
 ///
 /// By default, skips hidden entries (names starting with `.`, along with
 /// everything under a hidden directory); use [`with_filter`](Self::with_filter)
-/// to customize which entries are included. Symlinks (never followed) and
-/// anything that is neither a regular file nor a directory are always skipped.
-/// A file with several hard links is counted once, under the first of its paths
-/// that gets listed.
+/// to customize which entries are included. Symlinks (never followed),
+/// anything that is neither a regular file nor a directory, and entries that
+/// disappear concurrently during a scan (`ENOENT` / NFS `ESTALE`) are always
+/// skipped. A file with several hard links is counted once, under the first of
+/// its paths that gets listed.
 #[derive(Default)]
 pub struct LocalBackend {
     /// Every file with several hard links counted so far, keyed by `(dev, ino)`.
@@ -90,16 +91,24 @@ fn list_dir_sync(
         };
         // `DirEntry::file_type` uses `d_type` when available (no extra syscall)
         // and never follows symlinks.
-        let file_type = entry
-            .file_type()
-            .map_err(|e| io_error(path.clone().unwrap_or_else(|| entry.path()), e))?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) if is_vanished_io_error(&e) => continue,
+            Err(e) => {
+                return Err(io_error(path.unwrap_or_else(|| entry.path()), e));
+            }
+        };
         if file_type.is_dir() {
             let path = path.unwrap_or_else(|| entry.path());
             listing.subdirs.push(path_to_string(path)?);
         } else if file_type.is_file() {
-            let meta = entry
-                .metadata()
-                .map_err(|e| io_error(path.unwrap_or_else(|| entry.path()), e))?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if is_vanished_io_error(&e) => continue,
+                Err(e) => {
+                    return Err(io_error(path.unwrap_or_else(|| entry.path()), e));
+                }
+            };
             let modified_at = meta.modified().ok();
             if meta.nlink() > 1 {
                 hardlinked.push(((meta.dev(), meta.ino()), meta.len(), modified_at));
