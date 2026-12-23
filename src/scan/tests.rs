@@ -468,7 +468,10 @@ async fn cache_preserves_size_percentiles_when_pruning_subtrees() {
         .await
         .unwrap();
     assert_eq!(updated.take_listed(), vec!["/data", "/data/b"]);
-    assert_eq!(second["a"].size_percentiles(), first["a"].size_percentiles());
+    assert_eq!(
+        second["a"].size_percentiles(),
+        first["a"].size_percentiles()
+    );
     assert_eq!(
         second[""].size_percentiles(),
         Some(crate::SizePercentiles {
@@ -479,4 +482,111 @@ async fn cache_preserves_size_percentiles_when_pruning_subtrees() {
             p100: 200,
         })
     );
+}
+
+struct FallibleBackend(HashMap<&'static str, std::result::Result<Listing, fn() -> std::io::Error>>);
+
+impl FallibleBackend {
+    fn get(&self, dir: &str) -> Result<&Listing> {
+        match self.0.get(dir) {
+            Some(Ok(listing)) => Ok(listing),
+            Some(Err(mk_err)) => Err(crate::Error::Io {
+                path: dir.into(),
+                source: mk_err(),
+            }),
+            None => Err(crate::Error::Io {
+                path: dir.into(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            }),
+        }
+    }
+}
+
+impl Backend for FallibleBackend {
+    async fn dir_modified_at(&self, dir: &str) -> Result<Option<SystemTime>> {
+        Ok(self.get(dir)?.modified_at)
+    }
+
+    async fn list_dir(&self, dir: &str) -> Result<Listing> {
+        Ok(self.get(dir)?.clone())
+    }
+}
+
+fn stale_err() -> std::io::Error {
+    #[cfg(target_os = "linux")]
+    let raw = 116;
+    #[cfg(not(target_os = "linux"))]
+    let raw = 70;
+    std::io::Error::from_raw_os_error(raw)
+}
+
+fn permission_denied_err() -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+}
+
+#[tokio::test]
+async fn vanished_subdirs_are_skipped_while_other_errors_fail() {
+    let backend = FallibleBackend(HashMap::from([
+        (
+            "/data",
+            Ok(listing(
+                &["/data/a", "/data/gone", "/data/stale"],
+                meta(10, 1),
+            )),
+        ),
+        ("/data/a", Ok(listing(&["/data/a/b"], meta(20, 2)))),
+        ("/data/stale", Err(stale_err as fn() -> std::io::Error)),
+    ]));
+
+    let dirs = scan(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+        .await
+        .unwrap();
+    assert_eq!(dirs, expected(&[("", meta(30, 3)), ("a", meta(20, 2))]));
+
+    let denied = FallibleBackend(HashMap::from([
+        ("/data", Ok(listing(&["/data/denied"], meta(1, 1)))),
+        (
+            "/data/denied",
+            Err(permission_denied_err as fn() -> std::io::Error),
+        ),
+    ]));
+    let err = scan(&denied, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::Io { ref source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+}
+
+#[tokio::test]
+async fn vanished_cached_subdir_is_skipped_in_listing_cache_scan() {
+    let dir = |subdirs: &[&str], files, mtime| Listing {
+        modified_at: Some(ts(mtime)),
+        ..listing(subdirs, files)
+    };
+    let initial = TrackingBackend::new(HashMap::from([
+        ("/data", dir(&["/data/a", "/data/gone"], meta(1, 1), 100)),
+        ("/data/a", dir(&[], meta(2, 1), 200)),
+        ("/data/gone", dir(&[], meta(30, 1), 300)),
+    ]));
+    let (_, prev_listings) = scan_listings(&initial, &HashMap::new()).await;
+
+    let updated = FallibleBackend(HashMap::from([
+        (
+            "/data",
+            Ok(dir(&["/data/a", "/data/gone"], meta(1, 1), 100)),
+        ),
+        ("/data/a", Ok(dir(&[], meta(2, 1), 200))),
+    ]));
+    let (dirs, next_listings) = scan_listings(&updated, &prev_listings).await;
+    assert_eq!(
+        dirs,
+        expected(&[
+            ("", meta_with_times(3, 2, None, Some(100))),
+            ("a", meta_with_times(2, 1, None, Some(200))),
+        ])
+    );
+    assert!(!next_listings.contains_key("gone"));
 }

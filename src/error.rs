@@ -51,6 +51,52 @@ impl Error {
     pub fn callback(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Callback(err.into())
     }
+
+    /// Returns `true` when the error indicates that a path disappeared
+    /// concurrently during a scan (POSIX `ENOENT` / NFS `ESTALE`, or object
+    /// storage `NotFound`).
+    pub(crate) fn is_vanished(&self) -> bool {
+        match self {
+            Self::Io { source, .. } => is_vanished_io_error(source),
+            Self::Opendal(err) => err.kind() == opendal::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+}
+
+/// Returns `true` when an I/O error means the entry disappeared concurrently
+/// (`ENOENT` or NFS `ESTALE`).
+pub(crate) fn is_vanished_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "x86",
+        )
+    ))]
+    if err.raw_os_error() == Some(116) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    if err.raw_os_error() == Some(70) {
+        return true;
+    }
+    false
 }
 
 /// Wraps an I/O error with the path that failed.

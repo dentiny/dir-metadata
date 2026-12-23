@@ -145,10 +145,8 @@ impl Backend for ObjectStorageBackend {
                     self.root,
                     entry.path().trim_end_matches('/')
                 ));
-            } else {
-                entry_info(&self.operator, &entry)
-                    .await?
-                    .add_to(&mut listing.files);
+            } else if let Some(info) = entry_info(&self.operator, &entry).await? {
+                info.add_to(&mut listing.files);
             }
         }
         Ok(listing)

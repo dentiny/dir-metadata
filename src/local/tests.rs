@@ -162,7 +162,11 @@ async fn custom_filter_can_include_hidden_and_exclude_specific_paths() {
         expected(&[
             (
                 "",
-                dir_meta(&root, "", &[".hidden/f.txt", "a/b.txt", "a/internal.duckdb"])
+                dir_meta(
+                    &root,
+                    "",
+                    &[".hidden/f.txt", "a/b.txt", "a/internal.duckdb"]
+                )
             ),
             (".hidden", dir_meta(&root, ".hidden", &[".hidden/f.txt"])),
             ("a", dir_meta(&root, "a", &["a/b.txt", "a/internal.duckdb"])),
@@ -257,4 +261,40 @@ async fn file_modified_at_range_rolls_up_across_nested_dirs() {
     assert_eq!(dirs["a"].latest_file_modified_at, Some(mid_mtime));
     assert_eq!(dirs[""].oldest_file_modified_at, Some(old_mtime));
     assert_eq!(dirs[""].latest_file_modified_at, Some(new_mtime));
+}
+
+#[tokio::test]
+async fn subdir_removed_between_parent_list_and_visit_is_skipped() {
+    let tmp = tree(&[("keep/a.txt", 10), ("vanish/b.txt", 20)]);
+    let root = tmp.path().to_path_buf();
+    let vanish_path = root.join("vanish");
+
+    struct DeletingWrapper {
+        inner: LocalBackend,
+        root: String,
+        target: std::path::PathBuf,
+    }
+
+    impl Backend for DeletingWrapper {
+        async fn list_dir(&self, dir: &str) -> Result<Listing> {
+            let listing = self.inner.list_dir(dir).await?;
+            if dir == self.root {
+                let _ = fs::remove_dir_all(&self.target);
+            }
+            Ok(listing)
+        }
+    }
+
+    let backend = DeletingWrapper {
+        inner: LocalBackend::new(),
+        root: root.to_str().unwrap().to_owned(),
+        target: vanish_path,
+    };
+
+    let dirs = scan(&backend, root.to_str().unwrap(), 1).await.unwrap();
+    assert!(dirs.contains_key(""));
+    assert!(dirs.contains_key("keep"));
+    assert!(!dirs.contains_key("vanish"));
+    assert_eq!(dirs[""].total_size, 10);
+    assert_eq!(dirs[""].file_count, 1);
 }

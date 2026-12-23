@@ -112,6 +112,7 @@ where
 enum VisitOutcome {
     Cached(DirMetadata),
     Listed(Listing),
+    Vanished,
 }
 
 /// What a walk reuses from a previous scan.
@@ -179,27 +180,38 @@ where
                 break;
             };
             in_flight.push(async move {
-                match reuse {
-                    Reuse::Subtrees(cache) => {
-                        if let Some(cached) = cache.get(&dir.key)
-                            && cached.modified_at.is_some()
-                            && backend.dir_modified_at(&dir.path).await? == cached.modified_at
-                        {
-                            return Result::Ok((dir, VisitOutcome::Cached(cached)));
+                let is_root = dir.is_root();
+                let visit = async {
+                    match reuse {
+                        Reuse::Subtrees(cache) => {
+                            if let Some(cached) = cache.get(&dir.key)
+                                && cached.modified_at.is_some()
+                                && backend.dir_modified_at(&dir.path).await? == cached.modified_at
+                            {
+                                return Result::Ok(VisitOutcome::Cached(cached));
+                            }
                         }
-                    }
-                    Reuse::Listings(listings) => {
-                        if let Some(cached) = listings.get(&dir.key)
-                            && cached.modified_at.is_some()
-                            && backend.dir_modified_at(&dir.path).await? == cached.modified_at
-                        {
-                            return Result::Ok((dir, VisitOutcome::Listed(cached)));
+                        Reuse::Listings(listings) => {
+                            if let Some(cached) = listings.get(&dir.key)
+                                && cached.modified_at.is_some()
+                                && backend.dir_modified_at(&dir.path).await? == cached.modified_at
+                            {
+                                return Result::Ok(VisitOutcome::Listed(cached));
+                            }
                         }
+                        Reuse::Nothing => {}
                     }
-                    Reuse::Nothing => {}
+                    let listing = backend.list_dir(&dir.path).await?;
+                    Result::Ok(VisitOutcome::Listed(listing))
                 }
-                let listing = backend.list_dir(&dir.path).await?;
-                Result::Ok((dir, VisitOutcome::Listed(listing)))
+                .await;
+                match visit {
+                    Ok(outcome) => Result::Ok((dir, outcome)),
+                    Err(err) if !is_root && err.is_vanished() => {
+                        Result::Ok((dir, VisitOutcome::Vanished))
+                    }
+                    Err(err) => Err(err),
+                }
             });
         }
         let Some(res) = in_flight.next().await else {
@@ -217,6 +229,9 @@ where
                 state
                     .record_listing(dir, listing, attached, &mut on_dir)
                     .await?;
+            }
+            VisitOutcome::Vanished => {
+                state.record_vanished(dir, &mut on_dir).await?;
             }
         }
     }
