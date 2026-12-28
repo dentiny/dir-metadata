@@ -15,9 +15,9 @@ datasketches = { version = "0.7.1", features = ["kll"] }
 futures = "0.3"
 opendal = { version = "0.59.5", features = ["services-s3"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
 more-asserts = "0.3"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
