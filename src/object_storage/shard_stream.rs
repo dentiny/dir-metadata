@@ -3,6 +3,7 @@ use std::time::SystemTime;
 
 use futures::TryStreamExt;
 use opendal::{Entry, Lister, Operator};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::backend::EntryFilter;
 use crate::{DirMetadata, Result};
@@ -60,16 +61,47 @@ fn is_under_prefix(dir_path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Iterates ancestor prefixes of `dir_path`, e.g. `"a/b/c"` yields `"a"`,
-/// `"a/b"`, `"a/b/c"`.
-fn ancestor_prefixes(dir_path: &str) -> impl Iterator<Item = &str> {
-    dir_path
-        .match_indices('/')
-        .map(|(idx, _)| &dir_path[..idx])
-        .chain((!dir_path.is_empty()).then_some(dir_path))
+/// Returns whether `dir_path` is strictly nested below `parent_rel`.
+fn is_strict_descendant(dir_path: &str, parent_rel: &str) -> bool {
+    if parent_rel.is_empty() {
+        !dir_path.is_empty()
+    } else {
+        dir_path
+            .strip_prefix(parent_rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
-/// Streaming state for a single top-level shard prefix.
+/// Iterates strict ancestor prefixes of `dir_path` beneath `parent_rel`,
+/// e.g. for `parent_rel = "a"` and `dir_path = "a/b/c"`, yields `"a/b"`, `"a/b/c"`.
+fn ancestor_prefixes_below<'a>(
+    dir_path: &'a str,
+    parent_rel: &str,
+) -> impl Iterator<Item = &'a str> {
+    let start = if parent_rel.is_empty() {
+        0
+    } else {
+        parent_rel.len() + 1
+    };
+    dir_path[start..]
+        .match_indices('/')
+        .map(move |(idx, _)| &dir_path[..start + idx])
+        .chain(std::iter::once(dir_path))
+}
+
+/// Specification for one recursive `ListObjectsV2` shard stream.
+pub(super) struct ShardSpec {
+    pub(super) parent_idx: usize,
+    pub(super) parent_rel: String,
+    pub(super) list_prefix: String,
+    pub(super) start_after: Option<String>,
+    pub(super) use_server_start_after: bool,
+    pub(super) end_exclusive: Option<String>,
+    pub(super) initial_dir_rel: Option<String>,
+}
+
+/// Streaming state for a single prefix shard or coalesced lexicographic range
+/// shard beneath an expanded ancestor directory.
 ///
 /// Exploits lexicographical ordering of object storage listings (e.g. S3
 /// `ListObjectsV2`) to emit completed directories bottom-up as soon as the
@@ -78,17 +110,22 @@ pub(super) struct ShardStream {
     operator: Operator,
     root_url: String,
     root_prefix: String,
-    shard_prefix: String,
+    pub(super) parent_idx: usize,
+    parent_rel: String,
+    list_prefix: String,
+    start_after: Option<String>,
+    use_server_start_after: bool,
+    end_exclusive: Option<String>,
     /// Opened on the first [`next_completed`](Self::next_completed) call.
     lister: Option<Lister>,
     filter: Option<EntryFilter>,
-    /// Active nested `(key, meta)` stack; each entry is a strict prefix of the
-    /// next.
+    /// Active nested `(key, meta)` stack strictly beneath `parent_rel`; each
+    /// entry is a strict prefix of the next.
     stack: Vec<(String, DirMetadata)>,
     /// Completed directories popped from `stack` and ready to emit bottom-up.
     ready: VecDeque<(String, DirMetadata)>,
-    /// Total metadata across all objects in this shard, rolled into root once
-    /// the shard completes.
+    /// Total metadata across all objects in this shard, rolled into its parent
+    /// node once the shard completes.
     pub(super) shard_total: DirMetadata,
     eof: bool,
 }
@@ -98,19 +135,25 @@ impl ShardStream {
         operator: Operator,
         root_url: String,
         root_prefix: String,
-        shard_prefix: String,
-        shard_key: String,
+        spec: ShardSpec,
         filter: Option<EntryFilter>,
     ) -> Self {
         let mut stack = Vec::new();
-        if !shard_key.is_empty() {
-            stack.push((shard_key, DirMetadata::default()));
+        if let Some(dir_rel) = spec.initial_dir_rel {
+            if !dir_rel.is_empty() {
+                stack.push((dir_rel, DirMetadata::default()));
+            }
         }
         Self {
             operator,
             root_url,
             root_prefix,
-            shard_prefix,
+            parent_idx: spec.parent_idx,
+            parent_rel: spec.parent_rel,
+            list_prefix: spec.list_prefix,
+            start_after: spec.start_after,
+            use_server_start_after: spec.use_server_start_after,
+            end_exclusive: spec.end_exclusive,
             lister: None,
             filter,
             stack,
@@ -137,7 +180,7 @@ impl ShardStream {
             self.pop_top();
         }
         let existing = self.stack.len();
-        for prefix in ancestor_prefixes(dir_path).skip(existing) {
+        for prefix in ancestor_prefixes_below(dir_path, &self.parent_rel).skip(existing) {
             self.stack.push((prefix.to_owned(), DirMetadata::default()));
         }
     }
@@ -152,15 +195,33 @@ impl ShardStream {
             }
             let lister = match &mut self.lister {
                 Some(lister) => lister,
-                None => self.lister.insert(
-                    self.operator
-                        .lister_with(&self.shard_prefix)
-                        .recursive(true)
-                        .await?,
-                ),
+                None => {
+                    let mut req = self.operator.lister_with(&self.list_prefix).recursive(true);
+                    if self.use_server_start_after {
+                        if let Some(sa) = &self.start_after {
+                            req = req.start_after(sa);
+                        }
+                    }
+                    self.lister.insert(req.await?)
+                }
             };
             match lister.try_next().await? {
                 Some(entry) => {
+                    if let Some(end) = &self.end_exclusive {
+                        if entry.path() >= end.as_str() {
+                            self.eof = true;
+                            while !self.stack.is_empty() {
+                                self.pop_top();
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(sa) = &self.start_after {
+                        if entry.path() <= sa.as_str() {
+                            continue;
+                        }
+                    }
+
                     let Some(rel) = entry
                         .path()
                         .strip_prefix(&self.root_prefix)
@@ -186,13 +247,16 @@ impl ShardStream {
 
                     if entry.metadata().is_dir() {
                         let dir_path = rel.trim_end_matches('/');
-                        if !dir_path.is_empty() {
+                        if is_strict_descendant(dir_path, &self.parent_rel) {
                             self.advance_stack(dir_path);
                         }
                         continue;
                     }
 
                     let dir_path = rel.rsplit_once('/').map_or("", |(d, _)| d);
+                    if !is_strict_descendant(dir_path, &self.parent_rel) {
+                        continue;
+                    }
                     self.advance_stack(dir_path);
 
                     let Some(info) = entry_info(&self.operator, &entry).await? else {
@@ -216,7 +280,12 @@ impl ShardStream {
 
 pub(super) async fn poll_shard(
     mut shard: ShardStream,
-) -> Result<(ShardStream, Option<(String, DirMetadata)>)> {
+    permit: OwnedSemaphorePermit,
+) -> Result<(
+    ShardStream,
+    OwnedSemaphorePermit,
+    Option<(String, DirMetadata)>,
+)> {
     let item = shard.next_completed().await?;
-    Ok((shard, item))
+    Ok((shard, permit, item))
 }

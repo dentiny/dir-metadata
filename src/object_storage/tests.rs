@@ -46,9 +46,7 @@ async fn sub_prefix_as_root() {
     let b = backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
     let root = format!("{}/warehouse/", b.root());
     assert_eq!(
-        scan(&b, &root, DEFAULT_MAX_CONCURRENT_LISTS)
-            .await
-            .unwrap(),
+        scan(&b, &root, DEFAULT_MAX_CONCURRENT_LISTS).await.unwrap(),
         expected(&[
             ("", meta_from_sizes(&[7, 1])),
             ("t1", meta_from_sizes(&[7]))
@@ -287,4 +285,130 @@ async fn hierarchical_mode_matches_flat_with_filter_and_streaming() {
     let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
     more_asserts::assert_lt!(pos("a/b"), pos("a"));
     more_asserts::assert_lt!(pos("a"), pos(""));
+}
+
+#[test]
+fn trailing_slash_boundary_strictly_separates_siblings() {
+    let mut prefixes = ["zw/a!/", "zw/a-b/", "zw/a/", "zw/a0/", "zw/a00/", "zw/b/"];
+    prefixes.sort_unstable();
+    for pair in prefixes.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        let boundary = replace_trailing_slash_with_zero(prev);
+        let sample_prev_key = format!("{prev}file.bin");
+        let sample_next_key = format!("{next}file.bin");
+        assert!(sample_prev_key < boundary);
+        assert!(boundary.as_str() < next);
+        assert!(sample_next_key > boundary);
+    }
+}
+
+#[tokio::test]
+async fn hybrid_mode_matches_flat_with_filter_and_range_coalescing() {
+    let mut objects: Vec<(String, usize)> = vec![
+        ("warehouse/root.bin".into(), 7),
+        ("warehouse/zw/direct_a.bin".into(), 11),
+        ("warehouse/zw/direct_m.bin".into(), 13),
+        ("warehouse/zw/direct_z.bin".into(), 17),
+        ("warehouse/zw/skip.tmp".into(), 999),
+        ("warehouse/zw/skip_dir/nested.bin".into(), 400),
+        ("warehouse/zw/a-b/x.bin".into(), 19),
+        ("warehouse/zw/a/y.bin".into(), 23),
+        ("warehouse/zw/a0/z.bin".into(), 29),
+        ("warehouse/zw/deep/l2/l3/l4/leaf.bin".into(), 31),
+        ("warehouse/single/only.bin".into(), 37),
+        ("other/z".into(), 999),
+    ];
+    for i in 0..90usize {
+        objects.push((format!("warehouse/zw/run_{i:03}/step_0/frame.png"), 10 + i));
+        objects.push((format!("warehouse/zw/run_{i:03}/step_1/frame.png"), 20 + i));
+    }
+    let obj_refs: Vec<(&str, usize)> = objects.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&obj_refs)
+        .await
+        .with_filter(|url| !url.ends_with(".tmp") && !url.ends_with("/skip_dir"));
+    let sub = format!("{}/warehouse/", base.root());
+
+    let flat_res = scan(&base, &sub, DEFAULT_MAX_CONCURRENT_LISTS)
+        .await
+        .unwrap();
+    let hier_res = scan(
+        &base.clone().with_listing_mode(ListingMode::Hierarchical),
+        &sub,
+        8,
+    )
+    .await
+    .unwrap();
+    let hybrid_res = scan(
+        &base.clone().with_listing_mode(ListingMode::Hybrid),
+        &sub,
+        8,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(flat_res, hier_res);
+    assert_eq!(flat_res, hybrid_res);
+
+    // Exercise range coalescing (start_after + end_exclusive) end-to-end.
+    let mut order = Vec::new();
+    let mut range_out = HashMap::new();
+    let config = ShardPlanConfig {
+        max_expand_depth: 2,
+        max_expand_children_per_dir: 10,
+        max_total_expand_calls: 64,
+        coalesce_ranges: true,
+        force_range_coalescing: true,
+    };
+    let root_meta = base
+        .scan_sharded(&sub, 4, config, |key, meta| {
+            order.push(key.clone());
+            assert!(range_out.insert(key, meta).is_none(), "duplicate dir");
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(range_out, flat_res);
+    assert_eq!(root_meta, flat_res[""]);
+    assert_eq!(order.last().map(String::as_str), Some(""));
+}
+
+#[tokio::test]
+async fn hybrid_handles_empty_bucket_and_root_files_only() {
+    let empty = backend(&[]).await.with_listing_mode(ListingMode::Hybrid);
+    assert_eq!(
+        scan(&empty, empty.root(), 4).await.unwrap(),
+        expected(&[("", meta_from_sizes(&[]))])
+    );
+
+    let flat = backend(&[("a.bin", 12), ("b.bin", 30)])
+        .await
+        .with_listing_mode(ListingMode::Hybrid);
+    assert_eq!(
+        scan(&flat, flat.root(), 4).await.unwrap(),
+        expected(&[("", meta_from_sizes(&[12, 30]))])
+    );
+}
+
+#[tokio::test]
+async fn shared_concurrency_limiter_works_across_modes() {
+    let limiter = Arc::new(Semaphore::new(2));
+    for mode in [
+        ListingMode::Flat,
+        ListingMode::Hierarchical,
+        ListingMode::Hybrid,
+    ] {
+        let b1 = backend(&[("a/1", 10), ("b/2", 20)])
+            .await
+            .with_listing_mode(mode)
+            .with_concurrency_limiter(Arc::clone(&limiter));
+        let b2 = backend(&[("c/3", 30), ("d/4", 40)])
+            .await
+            .with_listing_mode(mode)
+            .with_concurrency_limiter(Arc::clone(&limiter));
+        let (r1, r2) = tokio::try_join!(scan(&b1, b1.root(), 4), scan(&b2, b2.root(), 4)).unwrap();
+        assert_eq!(r1[""].total_size, 30);
+        assert_eq!(r2[""].total_size, 70);
+    }
+    assert_eq!(limiter.available_permits(), 2);
 }
