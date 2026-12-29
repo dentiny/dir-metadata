@@ -17,7 +17,7 @@ mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
-use shard_stream::{ShardSpec, ShardStream, entry_info, poll_shard};
+use shard_stream::{ShardSpec, ShardStream, entry_info, path_depth, poll_shard};
 
 /// Maximum directory levels below `root` to shallow-list in
 /// [`ListingMode::Hybrid`] before switching to `recursive(true)` shard streams.
@@ -57,6 +57,35 @@ pub enum ListingMode {
     Hybrid,
 }
 
+/// Configuration for [`ListingMode::Hybrid`] bounded shallow BFS prefix
+/// expansion and shard planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridConfig {
+    /// Maximum directory levels below `root` to shallow-list before switching
+    /// to `recursive(true)` shard streams (values `< 1` are clamped to `1`).
+    pub max_expand_depth: usize,
+    /// Maximum subdirectories a single parent may have and still be expanded
+    /// one level deeper during BFS discovery.
+    pub max_expand_children_per_dir: usize,
+    /// Maximum total shallow `list_dir` calls spent on BFS prefix discovery
+    /// for one scan.
+    pub max_total_expand_calls: usize,
+    /// Whether wide frontier parents are coalesced into contiguous
+    /// lexicographic `start_after` ranges when supported by the backend.
+    pub coalesce_ranges: bool,
+}
+
+impl Default for HybridConfig {
+    fn default() -> Self {
+        Self {
+            max_expand_depth: HYBRID_MAX_EXPAND_DEPTH,
+            max_expand_children_per_dir: HYBRID_MAX_EXPAND_CHILDREN_PER_DIR,
+            max_total_expand_calls: HYBRID_MAX_TOTAL_EXPAND_CALLS,
+            coalesce_ranges: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ShardPlanConfig {
     max_expand_depth: usize,
@@ -77,14 +106,16 @@ impl ShardPlanConfig {
         force_range_coalescing: false,
     };
 
-    const HYBRID: Self = Self {
-        max_expand_depth: HYBRID_MAX_EXPAND_DEPTH,
-        max_expand_children_per_dir: HYBRID_MAX_EXPAND_CHILDREN_PER_DIR,
-        max_total_expand_calls: HYBRID_MAX_TOTAL_EXPAND_CALLS,
-        coalesce_ranges: true,
-        #[cfg(test)]
-        force_range_coalescing: false,
-    };
+    fn from_hybrid(config: HybridConfig) -> Self {
+        Self {
+            max_expand_depth: config.max_expand_depth.max(1),
+            max_expand_children_per_dir: config.max_expand_children_per_dir,
+            max_total_expand_calls: config.max_total_expand_calls,
+            coalesce_ranges: config.coalesce_ranges,
+            #[cfg(test)]
+            force_range_coalescing: false,
+        }
+    }
 }
 
 /// Lists object storage through an OpenDAL [`Operator`], e.g. S3.
@@ -101,6 +132,11 @@ pub struct ObjectStorageBackend {
     filter: Option<EntryFilter>,
     /// Traversal strategy used by `scan` / `scan_stream`.
     listing_mode: ListingMode,
+    /// Expansion and sharding limits used when `listing_mode == ListingMode::Hybrid`.
+    hybrid_config: HybridConfig,
+    /// Optional maximum directory depth relative to the scan root to track and
+    /// emit; deeper objects still roll up into ancestor totals.
+    max_depth: Option<usize>,
     /// Optional shared concurrency limiter across multiple backends/buckets.
     concurrency_limiter: Option<Arc<Semaphore>>,
 }
@@ -111,6 +147,8 @@ impl fmt::Debug for ObjectStorageBackend {
             .field("root", &self.root)
             .field("has_custom_filter", &self.filter.is_some())
             .field("listing_mode", &self.listing_mode)
+            .field("hybrid_config", &self.hybrid_config)
+            .field("max_depth", &self.max_depth)
             .field(
                 "has_concurrency_limiter",
                 &self.concurrency_limiter.is_some(),
@@ -134,6 +172,8 @@ impl ObjectStorageBackend {
             root,
             filter: None,
             listing_mode: ListingMode::default(),
+            hybrid_config: HybridConfig::default(),
+            max_depth: None,
             concurrency_limiter: None,
         }
     }
@@ -155,6 +195,22 @@ impl ObjectStorageBackend {
         self
     }
 
+    /// Sets the [`HybridConfig`] used when [`ListingMode::Hybrid`] is active.
+    pub fn with_hybrid_config(mut self, config: HybridConfig) -> Self {
+        self.hybrid_config = config;
+        self
+    }
+
+    /// Caps the directory depth relative to the scan root for which individual
+    /// [`DirMetadata`] entries are tracked and emitted (`Some(0)` emits only
+    /// the root, `Some(1)` adds direct children, etc.). Objects beneath
+    /// `max_depth` are still scanned and rolled up into their ancestor totals
+    /// without allocating per-directory metadata or sketches for deeper paths.
+    pub fn with_max_depth(mut self, max_depth: Option<usize>) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
     /// Shares a global listing-concurrency [`Semaphore`] across one or more
     /// backends so concurrent multi-bucket scans dynamically rebalance a single
     /// request budget instead of statically dividing `max_concurrent_lists`.
@@ -166,6 +222,16 @@ impl ObjectStorageBackend {
     /// Returns the configured [`ListingMode`].
     pub fn listing_mode(&self) -> ListingMode {
         self.listing_mode
+    }
+
+    /// Returns the configured [`HybridConfig`].
+    pub fn hybrid_config(&self) -> HybridConfig {
+        self.hybrid_config
+    }
+
+    /// Returns the configured maximum emitted directory depth, if any.
+    pub fn max_depth(&self) -> Option<usize> {
+        self.max_depth
     }
 
     /// URL of the operator's root, e.g. `s3://bucket`. Directories passed to
@@ -249,8 +315,11 @@ impl ObjectStorageBackend {
         let mut current_level: Vec<(usize, String)> = vec![(0, root.to_owned())];
         let mut total_expand_calls = 0usize;
 
+        let max_expand_depth = config.max_expand_depth.max(1);
+        let max_depth = self.max_depth;
+
         // Phase 1: Bounded shallow BFS expansion.
-        for depth in 0..config.max_expand_depth {
+        for depth in 0..max_expand_depth {
             if current_level.is_empty() {
                 break;
             }
@@ -258,7 +327,7 @@ impl ObjectStorageBackend {
             let listed = list_level_concurrent(self, &current_level, max_conc, &permits).await?;
 
             let mut next_level: Vec<(usize, String)> = Vec::new();
-            let can_expand_deeper = depth + 1 < config.max_expand_depth;
+            let can_expand_deeper = depth + 1 < max_expand_depth;
 
             for (node_idx, listing) in listed {
                 nodes[node_idx].direct_file_count = listing.files.file_count;
@@ -281,7 +350,7 @@ impl ObjectStorageBackend {
                 subdirs.sort_unstable_by(|a, b| a.operator_dir.cmp(&b.operator_dir));
 
                 if subdirs.is_empty() {
-                    finish_node(&mut nodes, node_idx, &mut on_dir).await?;
+                    finish_node(&mut nodes, node_idx, max_depth, &mut on_dir).await?;
                     continue;
                 }
 
@@ -343,6 +412,7 @@ impl ObjectStorageBackend {
                         root_prefix.clone(),
                         spec,
                         self.filter.clone(),
+                        max_depth,
                     );
                     in_flight.push(poll_shard(shard, permit));
                 }
@@ -368,7 +438,7 @@ impl ObjectStorageBackend {
                             nodes[parent_idx].meta += shard_total;
                             nodes[parent_idx].pending_children -= 1;
                             if nodes[parent_idx].pending_children == 0 {
-                                finish_node(&mut nodes, parent_idx, &mut on_dir).await?;
+                                finish_node(&mut nodes, parent_idx, max_depth, &mut on_dir).await?;
                             }
                         }
                     }
@@ -384,6 +454,7 @@ impl ObjectStorageBackend {
                             root_prefix.clone(),
                             spec,
                             self.filter.clone(),
+                            max_depth,
                         );
                         in_flight.push(poll_shard(shard, permit));
                     }
@@ -437,11 +508,34 @@ impl Backend for ObjectStorageBackend {
                     .await
             }
             ListingMode::Hierarchical => {
-                crate::scan::walk_tree_stream(self, root, max_concurrent_lists, cache, on_dir).await
+                let max_depth = self.max_depth;
+                let mut on_dir = on_dir;
+                crate::scan::walk_tree_stream(
+                    self,
+                    root,
+                    max_concurrent_lists,
+                    cache,
+                    |key, meta| {
+                        let emit = max_depth.is_none_or(|d| path_depth(&key) <= d);
+                        let fut = emit.then(|| on_dir(key, meta));
+                        async move {
+                            if let Some(fut) = fut {
+                                fut.await?;
+                            }
+                            Ok(())
+                        }
+                    },
+                )
+                .await
             }
             ListingMode::Hybrid => {
-                self.scan_sharded(root, max_concurrent_lists, ShardPlanConfig::HYBRID, on_dir)
-                    .await
+                self.scan_sharded(
+                    root,
+                    max_concurrent_lists,
+                    ShardPlanConfig::from_hybrid(self.hybrid_config),
+                    on_dir,
+                )
+                .await
             }
         }
     }
@@ -519,6 +613,7 @@ async fn list_level_concurrent(
 async fn finish_node<F, Fut>(
     nodes: &mut [ExpandedNode],
     mut idx: usize,
+    max_depth: Option<usize>,
     on_dir: &mut F,
 ) -> Result<()>
 where
@@ -527,8 +622,10 @@ where
 {
     loop {
         let rel_path = std::mem::take(&mut nodes[idx].rel_path);
-        let meta = nodes[idx].meta.clone();
-        on_dir(rel_path, meta).await?;
+        if max_depth.is_none_or(|d| path_depth(&rel_path) <= d) {
+            let meta = nodes[idx].meta.clone();
+            on_dir(rel_path, meta).await?;
+        }
         let Some(parent) = nodes[idx].parent else {
             break;
         };

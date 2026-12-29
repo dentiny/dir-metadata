@@ -89,6 +89,38 @@ fn ancestor_prefixes_below<'a>(
         .chain(std::iter::once(dir_path))
 }
 
+/// Depth of a relative directory path beneath `root`: `""` is depth 0,
+/// `"a"` is depth 1, `"a/b"` is depth 2, etc.
+pub(super) fn path_depth(path: &str) -> usize {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.bytes().filter(|&b| b == b'/').count() + 1
+    }
+}
+
+/// Truncates `path` to at most `max_depth` segments beneath `root`.
+/// `max_depth = Some(0)` returns `""`; `None` returns `path` unchanged.
+pub(super) fn clamp_path_depth(path: &str, max_depth: Option<usize>) -> &str {
+    let Some(limit) = max_depth else {
+        return path;
+    };
+    if limit == 0 || path.is_empty() {
+        return "";
+    }
+    let mut slashes = 0usize;
+    for (idx, b) in path.bytes().enumerate() {
+        if b == b'/' {
+            slashes += 1;
+            if slashes == limit {
+                return &path[..idx];
+            }
+        }
+    }
+    path
+}
+
 /// Specification for one recursive `ListObjectsV2` shard stream.
 pub(super) struct ShardSpec {
     pub(super) parent_idx: usize,
@@ -119,6 +151,10 @@ pub(super) struct ShardStream {
     /// Opened on the first [`next_completed`](Self::next_completed) call.
     lister: Option<Lister>,
     filter: Option<EntryFilter>,
+    /// Maximum directory depth relative to `root` to track on `stack` and emit.
+    /// Objects beneath `max_depth` still roll up into `shard_total` and into
+    /// their depth-`max_depth` ancestor without allocating deeper `DirMetadata`.
+    max_depth: Option<usize>,
     /// Active nested `(key, meta)` stack strictly beneath `parent_rel`; each
     /// entry is a strict prefix of the next.
     stack: Vec<(String, DirMetadata)>,
@@ -137,10 +173,11 @@ impl ShardStream {
         root_prefix: String,
         spec: ShardSpec,
         filter: Option<EntryFilter>,
+        max_depth: Option<usize>,
     ) -> Self {
         let mut stack = Vec::new();
         if let Some(dir_rel) = spec.initial_dir_rel {
-            if !dir_rel.is_empty() {
+            if !dir_rel.is_empty() && max_depth.is_none_or(|d| path_depth(&dir_rel) <= d) {
                 stack.push((dir_rel, DirMetadata::default()));
             }
         }
@@ -156,6 +193,7 @@ impl ShardStream {
             end_exclusive: spec.end_exclusive,
             lister: None,
             filter,
+            max_depth,
             stack,
             ready: VecDeque::new(),
             shard_total: DirMetadata::default(),
@@ -173,14 +211,21 @@ impl ShardStream {
     }
 
     fn advance_stack(&mut self, dir_path: &str) {
+        let clamped = clamp_path_depth(dir_path, self.max_depth);
+        if !is_strict_descendant(clamped, &self.parent_rel) {
+            while !self.stack.is_empty() {
+                self.pop_top();
+            }
+            return;
+        }
         while let Some((top_key, _)) = self.stack.last() {
-            if is_under_prefix(dir_path, top_key) {
+            if is_under_prefix(clamped, top_key) {
                 break;
             }
             self.pop_top();
         }
         let existing = self.stack.len();
-        for prefix in ancestor_prefixes_below(dir_path, &self.parent_rel).skip(existing) {
+        for prefix in ancestor_prefixes_below(clamped, &self.parent_rel).skip(existing) {
             self.stack.push((prefix.to_owned(), DirMetadata::default()));
         }
     }
