@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "dir-metadata"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "datasketches",
  "futures",
