@@ -121,6 +121,18 @@ pub(super) fn clamp_path_depth(path: &str, max_depth: Option<usize>) -> &str {
     path
 }
 
+/// Result of advancing a [`ShardStream`] by one step.
+pub(super) enum ShardStep {
+    /// A completed directory ready to emit bottom-up.
+    Dir(String, DirMetadata),
+    /// Progress checkpoint reached after scanning `split_check_entries` raw
+    /// entries without emitting a directory, giving the scheduler a chance to
+    /// dynamically split a slow tail shard while workers are idle.
+    SplitCheck,
+    /// Shard reached EOF and drained all completed directories.
+    Done,
+}
+
 /// Specification for one recursive `ListObjectsV2` shard stream.
 pub(super) struct ShardSpec {
     pub(super) parent_idx: usize,
@@ -143,12 +155,12 @@ pub(super) struct ShardStream {
     root_url: String,
     root_prefix: String,
     pub(super) parent_idx: usize,
-    parent_rel: String,
-    list_prefix: String,
+    pub(super) parent_rel: String,
+    pub(super) list_prefix: String,
     start_after: Option<String>,
     use_server_start_after: bool,
-    end_exclusive: Option<String>,
-    /// Opened on the first [`next_completed`](Self::next_completed) call.
+    pub(super) end_exclusive: Option<String>,
+    /// Opened on the first [`next_step`](Self::next_step) call.
     lister: Option<Lister>,
     filter: Option<EntryFilter>,
     /// Maximum directory depth relative to `root` to track on `stack` and emit.
@@ -157,12 +169,26 @@ pub(super) struct ShardStream {
     max_depth: Option<usize>,
     /// Active nested `(key, meta)` stack strictly beneath `parent_rel`; each
     /// entry is a strict prefix of the next.
-    stack: Vec<(String, DirMetadata)>,
+    pub(super) stack: Vec<(String, DirMetadata)>,
     /// Completed directories popped from `stack` and ready to emit bottom-up.
-    ready: VecDeque<(String, DirMetadata)>,
+    pub(super) ready: VecDeque<(String, DirMetadata)>,
+    /// Metadata from entries and top-level directories already popped off
+    /// `stack` (not currently represented in `stack`). Invariant:
+    /// `shard_total == completed_top_meta + sum(stack.meta)`.
+    pub(super) completed_top_meta: DirMetadata,
     /// Total metadata across all objects in this shard, rolled into its parent
     /// node once the shard completes.
     pub(super) shard_total: DirMetadata,
+    /// Raw entries scanned from `lister` since creation or last split check.
+    pub(super) entries_since_split: usize,
+    /// If > 0, yield [`ShardStep::SplitCheck`] once `entries_since_split`
+    /// reaches this threshold with an empty `ready` queue.
+    split_check_entries: usize,
+    /// Most recent operator-relative entry path processed by this shard.
+    pub(super) last_entry_path: Option<String>,
+    /// Operator-relative directory already probed as a flat leaf so we don't
+    /// re-probe it repeatedly.
+    pub(super) probed_dir_op: Option<String>,
     eof: bool,
 }
 
@@ -174,6 +200,7 @@ impl ShardStream {
         spec: ShardSpec,
         filter: Option<EntryFilter>,
         max_depth: Option<usize>,
+        split_check_entries: usize,
     ) -> Self {
         let mut stack = Vec::new();
         if let Some(dir_rel) = spec.initial_dir_rel {
@@ -196,15 +223,36 @@ impl ShardStream {
             max_depth,
             stack,
             ready: VecDeque::new(),
+            completed_top_meta: DirMetadata::default(),
             shard_total: DirMetadata::default(),
+            entries_since_split: 0,
+            split_check_entries,
+            last_entry_path: None,
+            probed_dir_op: None,
             eof: false,
         }
+    }
+
+    /// Removes `stack[0]` so it can be promoted into an `ExpandedNode`,
+    /// returning `(completed_top_meta_for_old_parent, front_rel, front_meta)`
+    /// and re-basing `shard_total` onto the remaining `stack`.
+    pub(super) fn promote_stack_front(&mut self) -> (DirMetadata, String, DirMetadata) {
+        let completed = std::mem::take(&mut self.completed_top_meta);
+        let (front_rel, front_meta) = self.stack.remove(0);
+        let mut remaining = DirMetadata::default();
+        for (_, m) in &self.stack {
+            remaining += m;
+        }
+        self.shard_total = remaining;
+        (completed, front_rel, front_meta)
     }
 
     fn pop_top(&mut self) {
         if let Some((key, meta)) = self.stack.pop() {
             if let Some((_, parent_meta)) = self.stack.last_mut() {
                 *parent_meta += &meta;
+            } else {
+                self.completed_top_meta += &meta;
             }
             self.ready.push_back((key, meta));
         }
@@ -230,13 +278,13 @@ impl ShardStream {
         }
     }
 
-    async fn next_completed(&mut self) -> Result<Option<(String, DirMetadata)>> {
+    async fn next_step(&mut self) -> Result<ShardStep> {
         loop {
-            if let Some(done) = self.ready.pop_front() {
-                return Ok(Some(done));
+            if let Some((key, meta)) = self.ready.pop_front() {
+                return Ok(ShardStep::Dir(key, meta));
             }
             if self.eof {
-                return Ok(None);
+                return Ok(ShardStep::Done);
             }
             let lister = match &mut self.lister {
                 Some(lister) => lister,
@@ -267,6 +315,9 @@ impl ShardStream {
                         }
                     }
 
+                    self.entries_since_split += 1;
+                    self.last_entry_path = Some(entry.path().to_owned());
+
                     let Some(rel) = entry
                         .path()
                         .strip_prefix(&self.root_prefix)
@@ -295,6 +346,12 @@ impl ShardStream {
                         if is_strict_descendant(dir_path, &self.parent_rel) {
                             self.advance_stack(dir_path);
                         }
+                        if self.ready.is_empty()
+                            && self.split_check_entries > 0
+                            && self.entries_since_split >= self.split_check_entries
+                        {
+                            return Ok(ShardStep::SplitCheck);
+                        }
                         continue;
                     }
 
@@ -310,6 +367,15 @@ impl ShardStream {
                     info.add_to(&mut self.shard_total);
                     if let Some((_, top_meta)) = self.stack.last_mut() {
                         info.add_to(top_meta);
+                    } else {
+                        info.add_to(&mut self.completed_top_meta);
+                    }
+
+                    if self.ready.is_empty()
+                        && self.split_check_entries > 0
+                        && self.entries_since_split >= self.split_check_entries
+                    {
+                        return Ok(ShardStep::SplitCheck);
                     }
                 }
                 None => {
@@ -326,11 +392,7 @@ impl ShardStream {
 pub(super) async fn poll_shard(
     mut shard: ShardStream,
     permit: OwnedSemaphorePermit,
-) -> Result<(
-    ShardStream,
-    OwnedSemaphorePermit,
-    Option<(String, DirMetadata)>,
-)> {
-    let item = shard.next_completed().await?;
-    Ok((shard, permit, item))
+) -> Result<(ShardStream, OwnedSemaphorePermit, ShardStep)> {
+    let step = shard.next_step().await?;
+    Ok((shard, permit, step))
 }
