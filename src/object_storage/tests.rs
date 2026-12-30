@@ -357,7 +357,10 @@ async fn hybrid_mode_matches_flat_with_filter_and_range_coalescing() {
         max_expand_children_per_dir: 10,
         max_total_expand_calls: 64,
         coalesce_ranges: true,
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 8,
         force_range_coalescing: true,
+        force_dynamic_tail_split: true,
     };
     let root_meta = base
         .scan_sharded(&sub, 4, config, |key, meta| {
@@ -411,4 +414,340 @@ async fn shared_concurrency_limiter_works_across_modes() {
         assert_eq!(r2[""].total_size, 70);
     }
     assert_eq!(limiter.available_permits(), 2);
+}
+
+fn assert_bottom_up_order(order: &[String]) {
+    let pos: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    for key in order {
+        if key.is_empty() {
+            continue;
+        }
+        let parent = key.rsplit_once('/').map_or("", |(p, _)| p);
+        assert!(
+            pos[key.as_str()] < pos[parent],
+            "expected child '{key}' before parent '{parent}'"
+        );
+    }
+    assert_eq!(order.last().map(String::as_str), Some(""));
+}
+
+/// Asserts two directory metadata maps match exactly on all deterministic
+/// fields and exact KLL sketches (<= 200 items), and match on KLL weight and
+/// min/max bounds when a directory exceeds KLL's exact capacity (k = 200,
+/// where parallel merge order can compact different random samples).
+fn assert_dir_maps_match(
+    actual: &HashMap<String, DirMetadata>,
+    expected: &HashMap<String, DirMetadata>,
+) {
+    assert_eq!(actual.len(), expected.len(), "directory count mismatch");
+    for (key, exp) in expected {
+        let act = actual
+            .get(key)
+            .unwrap_or_else(|| panic!("missing dir '{key}'"));
+        assert_eq!(
+            act.total_size, exp.total_size,
+            "total_size mismatch at '{key}'"
+        );
+        assert_eq!(
+            act.file_count, exp.file_count,
+            "file_count mismatch at '{key}'"
+        );
+        assert_eq!(
+            act.created_at, exp.created_at,
+            "created_at mismatch at '{key}'"
+        );
+        assert_eq!(
+            act.modified_at, exp.modified_at,
+            "modified_at mismatch at '{key}'"
+        );
+        assert_eq!(
+            act.oldest_file_modified_at, exp.oldest_file_modified_at,
+            "oldest_file_modified_at mismatch at '{key}'"
+        );
+        assert_eq!(
+            act.latest_file_modified_at, exp.latest_file_modified_at,
+            "latest_file_modified_at mismatch at '{key}'"
+        );
+        if exp.file_count <= 200 {
+            assert_eq!(act, exp, "metadata mismatch at '{key}'");
+        } else {
+            assert_eq!(
+                act.size_percentiles().map(|p| p.p100),
+                exp.size_percentiles().map(|p| p.p100),
+                "p100 mismatch at '{key}'"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dynamic_tail_split_matches_flat_on_deep_skewed_tree() {
+    // One tiny sibling finishes immediately; the other branch has a
+    // single-child chain (deep/only_child/...) that explodes below
+    // max_expand_depth=1.
+    let mut files = vec![("tiny/a.bin".to_string(), 7usize)];
+    for b in 0..16usize {
+        files.push((format!("deep/only_child/b_{b:02}/direct.bin"), 10 + b));
+        for s in 0..4usize {
+            for f in 0..5usize {
+                files.push((
+                    format!("deep/only_child/b_{b:02}/s_{s:02}/f_{f}.bin"),
+                    b * 100 + s * 10 + f + 1,
+                ));
+            }
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs).await;
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    for force_coalesce in [false, true] {
+        let mut order = Vec::new();
+        let mut split_out = HashMap::new();
+        let config = ShardPlanConfig {
+            max_expand_depth: 1,
+            max_expand_children_per_dir: 0,
+            max_total_expand_calls: 1,
+            coalesce_ranges: true,
+            dynamic_tail_split: true,
+            dynamic_split_min_entries: 4,
+            force_range_coalescing: force_coalesce,
+            force_dynamic_tail_split: true,
+        };
+        let root_meta = base
+            .scan_sharded(&root, 8, config, |key, meta| {
+                order.push(key.clone());
+                assert!(
+                    split_out.insert(key, meta).is_none(),
+                    "duplicate dir (force_coalesce={force_coalesce})"
+                );
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+
+        assert_dir_maps_match(&split_out, &flat_res);
+        assert_eq!(root_meta, split_out[""]);
+        assert_bottom_up_order(&order);
+    }
+}
+
+#[tokio::test]
+async fn dynamic_tail_split_coalesced_range_and_boundary_filenames() {
+    // Exercise splitting a coalesced range shard (spawning S_tail) with
+    // pathological direct filenames equal to `C_end` (`sub_000`) and `D_end`
+    // (`part_000`) alongside directories `sub_00/` and `part_00/`.
+    let mut files = Vec::new();
+    for p in 0..10usize {
+        // Direct file literally named `part_{p:02}0` (= replace_trailing_slash_with_zero("part_{p:02}/")).
+        files.push((format!("root_sub/part_{p:02}0"), 111 + p));
+        for s in 0..8usize {
+            // Direct file literally named `sub_{s:02}0` (= replace_trailing_slash_with_zero("sub_{s:02}/")).
+            files.push((
+                format!("root_sub/part_{p:02}/sub_{s:02}0"),
+                222 + (p * 10 + s),
+            ));
+            for f in 0..4usize {
+                files.push((
+                    format!("root_sub/part_{p:02}/sub_{s:02}/item_{f}.dat"),
+                    p * 100 + s * 10 + f + 1,
+                ));
+            }
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs).await;
+    let sub = format!("{}/root_sub", base.root());
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &sub, 4)
+        .await
+        .unwrap();
+
+    let mut order = Vec::new();
+    let mut split_out = HashMap::new();
+    let config = ShardPlanConfig {
+        max_expand_depth: 1,
+        max_expand_children_per_dir: 0,
+        max_total_expand_calls: 1,
+        coalesce_ranges: true,
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 3,
+        force_range_coalescing: true,
+        force_dynamic_tail_split: true,
+    };
+    let root_meta = base
+        .scan_sharded(&sub, 6, config, |key, meta| {
+            order.push(key.clone());
+            assert!(split_out.insert(key, meta).is_none(), "duplicate dir");
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+
+    assert_dir_maps_match(&split_out, &flat_res);
+    assert_eq!(root_meta, split_out[""]);
+    assert_bottom_up_order(&order);
+}
+
+#[tokio::test]
+async fn dynamic_tail_split_respects_max_depth() {
+    // Deep skewed tree with max_depth=2 forces dynamic tail-splitting when
+    // `shard.stack.len() <= 1` and when `shard.stack.is_empty()`.
+    let mut files = vec![("small/x.bin".to_string(), 5usize)];
+    for a in 0..3usize {
+        for b in 0..6usize {
+            for c in 0..6usize {
+                for f in 0..4usize {
+                    files.push((
+                        format!("heavy/a_{a:02}/b_{b:02}/c_{c:02}/f_{f}.bin"),
+                        a * 1000 + b * 100 + c * 10 + f + 1,
+                    ));
+                }
+            }
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs).await.with_max_depth(Some(2));
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    for force_coalesce in [false, true] {
+        let mut order = Vec::new();
+        let mut split_out = HashMap::new();
+        let config = ShardPlanConfig {
+            max_expand_depth: 1,
+            max_expand_children_per_dir: 0,
+            max_total_expand_calls: 1,
+            coalesce_ranges: true,
+            dynamic_tail_split: true,
+            dynamic_split_min_entries: 4,
+            force_range_coalescing: force_coalesce,
+            force_dynamic_tail_split: true,
+        };
+        let root_meta = base
+            .scan_sharded(&root, 8, config, |key, meta| {
+                order.push(key.clone());
+                assert!(
+                    split_out.insert(key, meta).is_none(),
+                    "duplicate dir (force_coalesce={force_coalesce})"
+                );
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+
+        assert_dir_maps_match(&split_out, &flat_res);
+        assert_eq!(root_meta, split_out[""]);
+        assert_bottom_up_order(&order);
+        assert!(split_out.keys().all(|k| path_depth(k) <= 2));
+    }
+}
+
+#[tokio::test]
+async fn dynamic_tail_split_handles_flat_leaf_and_entry_filter() {
+    // Combine a wide flat leaf directory (direct files only) with a nested
+    // subtree and a custom EntryFilter.
+    let mut files = Vec::new();
+    for i in 0..80usize {
+        files.push((format!("flat_leaf/file_{i:03}.bin"), i + 1));
+    }
+    for s in 0..12usize {
+        for f in 0..5usize {
+            files.push((format!("nested/sub_{s:02}/f_{f}.bin"), s * 10 + f + 1));
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs)
+        .await
+        .with_filter(|url| !url.contains("sub_03") && !url.ends_with("f_2.bin"));
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    let mut order = Vec::new();
+    let mut split_out = HashMap::new();
+    let config = ShardPlanConfig {
+        max_expand_depth: 1,
+        max_expand_children_per_dir: 0,
+        max_total_expand_calls: 1,
+        coalesce_ranges: true,
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 4,
+        force_range_coalescing: true,
+        force_dynamic_tail_split: true,
+    };
+    let root_meta = base
+        .scan_sharded(&root, 8, config, |key, meta| {
+            order.push(key.clone());
+            assert!(split_out.insert(key, meta).is_none(), "duplicate dir");
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+
+    assert_dir_maps_match(&split_out, &flat_res);
+    assert_eq!(root_meta, split_out[""]);
+    assert_bottom_up_order(&order);
+}
+
+#[tokio::test]
+async fn filtered_tail_does_not_reopen_completed_directory() {
+    let base = backend(&[("a/b/1", 1), ("a/b/2", 2), ("a/b/skip", 3)])
+        .await
+        .with_filter(|url| !url.ends_with("/skip"));
+    let config = ShardPlanConfig {
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 3,
+        force_dynamic_tail_split: true,
+        ..ShardPlanConfig::FLAT
+    };
+    let mut dirs = Vec::new();
+    let total = base
+        .scan_sharded(base.root(), 4, config, |key, _| {
+            dirs.push(key);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(dirs, ["a/b", "a", ""]);
+    assert_eq!(total.file_count, 2);
+}
+
+#[tokio::test]
+async fn slow_probe_does_not_stall_another_recursive_scan() {
+    // The probe on a/ and the scan of b/ must both be polled to make progress.
+    let op = Operator::new(Memory::default())
+        .unwrap()
+        .layer(TimestampLayer::rendezvous(("a/", false), ("b/", true)));
+    for key in ["a/x/1", "a/x/2", "a/y/1", "b/1"] {
+        op.write(key, "x").await.unwrap();
+    }
+    let permits = Arc::new(Semaphore::new(3));
+    let base = ObjectStorageBackend::new(op).with_concurrency_limiter(permits.clone());
+    let config = ShardPlanConfig {
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 2,
+        force_dynamic_tail_split: true,
+        ..ShardPlanConfig::FLAT
+    };
+    let scan = base.scan_sharded(base.root(), 3, config, |_, _| std::future::ready(Ok(())));
+    let total = tokio::time::timeout(std::time::Duration::from_secs(3), scan)
+        .await
+        .expect("probe blocked the recursive scan")
+        .unwrap();
+    assert_eq!(total.file_count, 4);
+    assert_eq!(permits.available_permits(), 3);
 }

@@ -12,12 +12,14 @@ use crate::backend::EntryFilter;
 use crate::{Backend, DirCache, DirMetadata, Error, Listing, Result};
 
 mod shard_stream;
+mod tail_split;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
-use shard_stream::{ShardSpec, ShardStream, entry_info, path_depth, poll_shard};
+use shard_stream::{ShardSpec, ShardStep, ShardStream, entry_info, path_depth, poll_shard};
+use tail_split::SplitPlanner;
 
 /// Maximum directory levels below `root` to shallow-list in
 /// [`ListingMode::Hybrid`] before switching to `recursive(true)` shard streams.
@@ -34,6 +36,9 @@ const HYBRID_MAX_EXPAND_CHILDREN_PER_DIR: usize = 2_048;
 /// Maximum total shallow `list_dir` calls spent on BFS prefix discovery for
 /// one scan in [`ListingMode::Hybrid`].
 const HYBRID_MAX_TOTAL_EXPAND_CALLS: usize = 4_096;
+
+/// Check for idle workers after this many raw entries, at the next valid cursor.
+const DYNAMIC_SPLIT_MIN_ENTRIES: usize = 4_096;
 
 /// Strategy used by [`ObjectStorageBackend`] when scanning a directory tree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,7 +58,9 @@ pub enum ListingMode {
     /// `recursive(true)` shard streams. Wide frontier parents are coalesced
     /// into contiguous lexicographic `start_after` ranges when supported by
     /// the storage backend, achieving full parallelism without issuing one
-    /// LIST request per leaf directory.
+    /// LIST request per leaf directory. When concurrency slots go idle while
+    /// a few deep or skewed shards are still paging, active tail shards are
+    /// dynamically split in-place to keep workers saturated.
     Hybrid,
 }
 
@@ -92,8 +99,12 @@ struct ShardPlanConfig {
     max_expand_children_per_dir: usize,
     max_total_expand_calls: usize,
     coalesce_ranges: bool,
+    dynamic_tail_split: bool,
+    dynamic_split_min_entries: usize,
     #[cfg(test)]
     force_range_coalescing: bool,
+    #[cfg(test)]
+    force_dynamic_tail_split: bool,
 }
 
 impl ShardPlanConfig {
@@ -102,8 +113,12 @@ impl ShardPlanConfig {
         max_expand_children_per_dir: 0,
         max_total_expand_calls: 1,
         coalesce_ranges: false,
+        dynamic_tail_split: false,
+        dynamic_split_min_entries: 0,
         #[cfg(test)]
         force_range_coalescing: false,
+        #[cfg(test)]
+        force_dynamic_tail_split: false,
     };
 
     fn from_hybrid(config: HybridConfig) -> Self {
@@ -112,8 +127,12 @@ impl ShardPlanConfig {
             max_expand_children_per_dir: config.max_expand_children_per_dir,
             max_total_expand_calls: config.max_total_expand_calls,
             coalesce_ranges: config.coalesce_ranges,
+            dynamic_tail_split: true,
+            dynamic_split_min_entries: DYNAMIC_SPLIT_MIN_ENTRIES,
             #[cfg(test)]
             force_range_coalescing: false,
+            #[cfg(test)]
+            force_dynamic_tail_split: false,
         }
     }
 }
@@ -388,6 +407,18 @@ impl ObjectStorageBackend {
         #[cfg(not(test))]
         let allow_range_coalescing = config.coalesce_ranges && native_start_after;
 
+        #[cfg(test)]
+        let allow_dynamic_split =
+            config.dynamic_tail_split && (native_start_after || config.force_dynamic_tail_split);
+        #[cfg(not(test))]
+        let allow_dynamic_split = config.dynamic_tail_split && native_start_after;
+
+        let split_check_entries = if allow_dynamic_split {
+            config.dynamic_split_min_entries
+        } else {
+            0
+        };
+
         let desired_shards = max_conc.saturating_mul(4).clamp(64, 4_096);
         let mut pending_shards = plan_shards(
             &mut nodes,
@@ -400,8 +431,18 @@ impl ObjectStorageBackend {
         // Phase 2: Stream recursive shards concurrently under the semaphore.
         let mut in_flight = FuturesUnordered::new();
 
+        // A probe borrows its shard's slot and permit. Keep polling other
+        // scans while the probe waits for storage, even with a shared limiter.
+        let planner = SplitPlanner {
+            backend: self,
+            root_prefix: &root_prefix,
+            native_start_after,
+            allow_range_coalescing,
+        };
+        let mut probes = FuturesUnordered::new();
+
         loop {
-            while in_flight.len() < max_conc && !pending_shards.is_empty() {
+            while in_flight.len() + probes.len() < max_conc && !pending_shards.is_empty() {
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     break;
                 };
@@ -413,38 +454,52 @@ impl ObjectStorageBackend {
                         spec,
                         self.filter.clone(),
                         max_depth,
+                        split_check_entries,
                     );
                     in_flight.push(poll_shard(shard, permit));
                 }
             }
 
-            if in_flight.is_empty() && pending_shards.is_empty() {
+            let active = in_flight.len() + probes.len();
+            let idle = max_conc - active;
+            if active == 0 && pending_shards.is_empty() {
                 break;
             }
 
             tokio::select! {
-                biased;
+                Some(result) = probes.next(), if !probes.is_empty() => {
+                    let (mut shard, permit, plans) = result?;
+                    planner.apply(plans, &mut shard, &mut nodes, &mut pending_shards, idle);
+                    in_flight.push(poll_shard(shard, permit));
+                }
                 Some(res) = in_flight.next(), if !in_flight.is_empty() => {
-                    let (shard, permit, item) = res?;
-                    match item {
-                        Some((key, meta)) => {
-                            on_dir(key, meta).await?;
-                            in_flight.push(poll_shard(shard, permit));
+                    let (shard, permit, step) = res?;
+                    match step {
+                        ShardStep::Dir(key, meta) => on_dir(key, meta).await?,
+                        ShardStep::SplitCheck(entry) => {
+                            // One free slot should not trigger a probe on every busy shard.
+                            if pending_shards.is_empty()
+                                && probes.len() < idle.min(permits.available_permits())
+                            {
+                                probes.push(planner.probe(shard, permit, entry));
+                                continue;
+                            }
                         }
-                        None => {
+                        ShardStep::Done => {
                             let parent_idx = shard.parent_idx;
-                            let shard_total = shard.shard_total;
                             drop(permit);
-                            nodes[parent_idx].meta += shard_total;
+                            nodes[parent_idx].meta += shard.completed_top_meta;
                             nodes[parent_idx].pending_children -= 1;
                             if nodes[parent_idx].pending_children == 0 {
                                 finish_node(&mut nodes, parent_idx, max_depth, &mut on_dir).await?;
                             }
+                            continue;
                         }
                     }
+                    in_flight.push(poll_shard(shard, permit));
                 }
                 permit_res = permits.clone().acquire_owned(),
-                    if in_flight.len() < max_conc && !pending_shards.is_empty() =>
+                    if idle > 0 && !pending_shards.is_empty() =>
                 {
                     let permit = permit_res.expect("concurrency semaphore closed unexpectedly");
                     if let Some(spec) = pending_shards.pop_front() {
@@ -455,6 +510,7 @@ impl ObjectStorageBackend {
                             spec,
                             self.filter.clone(),
                             max_depth,
+                            split_check_entries,
                         );
                         in_flight.push(poll_shard(shard, permit));
                     }
@@ -683,7 +739,7 @@ fn plan_shards(
             && parent_direct_files <= (count as u64).saturating_mul(4);
 
         if coalesce_parent {
-            nodes[parent_idx].pending_children = target_ranges;
+            nodes[parent_idx].pending_children += target_ranges;
             for r in 0..target_ranges {
                 let lo = r * count / target_ranges;
                 let hi = (r + 1) * count / target_ranges;
@@ -702,7 +758,7 @@ fn plan_shards(
                 });
             }
         } else {
-            nodes[parent_idx].pending_children = count;
+            nodes[parent_idx].pending_children += count;
             for sub in subdirs {
                 shards.push_back(ShardSpec {
                     parent_idx,
