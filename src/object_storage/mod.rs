@@ -12,12 +12,14 @@ use crate::backend::EntryFilter;
 use crate::{Backend, DirCache, DirMetadata, Error, Listing, Result};
 
 mod shard_stream;
+mod tail_split;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
 use shard_stream::{ShardSpec, ShardStep, ShardStream, entry_info, path_depth, poll_shard};
+use tail_split::SplitPlanner;
 
 /// Maximum directory levels below `root` to shallow-list in
 /// [`ListingMode::Hybrid`] before switching to `recursive(true)` shard streams.
@@ -35,19 +37,8 @@ const HYBRID_MAX_EXPAND_CHILDREN_PER_DIR: usize = 2_048;
 /// one scan in [`ListingMode::Hybrid`].
 const HYBRID_MAX_TOTAL_EXPAND_CALLS: usize = 4_096;
 
-/// Minimum raw entries a shard must scan before dynamic tail-splitting will
-/// probe it when concurrency slots are idle. Keeps splitting zero-overhead for
-/// small/balanced shards while reacting within seconds on multi-million-object
-/// tail shards.
+/// Check for idle workers after this many raw entries, at the next valid cursor.
 const DYNAMIC_SPLIT_MIN_ENTRIES: usize = 4_096;
-
-/// Maximum direct files seen during a single dynamic tail-split probe with
-/// zero subdirectories before aborting the probe as a flat leaf directory.
-const DYNAMIC_SPLIT_FLAT_LEAF_FILE_LIMIT: usize = 4_096;
-
-/// Maximum single-child levels to drill down in one dynamic tail-split check
-/// (e.g. `a/b/c/huge/` where `a`, `b`, `c` have no remaining siblings).
-const DYNAMIC_SPLIT_MAX_DRILL_DEPTH: usize = 4;
 
 /// Strategy used by [`ObjectStorageBackend`] when scanning a directory tree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -440,8 +431,18 @@ impl ObjectStorageBackend {
         // Phase 2: Stream recursive shards concurrently under the semaphore.
         let mut in_flight = FuturesUnordered::new();
 
+        // A probe borrows its shard's slot and permit. Keep polling other
+        // scans while the probe waits for storage, even with a shared limiter.
+        let planner = SplitPlanner {
+            backend: self,
+            root_prefix: &root_prefix,
+            native_start_after,
+            allow_range_coalescing,
+        };
+        let mut probes = FuturesUnordered::new();
+
         loop {
-            while in_flight.len() < max_conc && !pending_shards.is_empty() {
+            while in_flight.len() + probes.len() < max_conc && !pending_shards.is_empty() {
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     break;
                 };
@@ -459,76 +460,46 @@ impl ObjectStorageBackend {
                 }
             }
 
-            if in_flight.is_empty() && pending_shards.is_empty() {
+            let active = in_flight.len() + probes.len();
+            let idle = max_conc - active;
+            if active == 0 && pending_shards.is_empty() {
                 break;
             }
 
             tokio::select! {
-                biased;
+                Some(result) = probes.next(), if !probes.is_empty() => {
+                    let (mut shard, permit, plans) = result?;
+                    planner.apply(plans, &mut shard, &mut nodes, &mut pending_shards, idle);
+                    in_flight.push(poll_shard(shard, permit));
+                }
                 Some(res) = in_flight.next(), if !in_flight.is_empty() => {
-                    let (mut shard, permit, step) = res?;
+                    let (shard, permit, step) = res?;
                     match step {
-                        ShardStep::Dir(key, meta) => {
-                            on_dir(key, meta).await?;
-                            if allow_dynamic_split
-                                && pending_shards.is_empty()
-                                && in_flight.len() + 1 < max_conc
-                                && permits.available_permits() > 0
-                                && shard.ready.is_empty()
-                                && shard.entries_since_split >= config.dynamic_split_min_entries
+                        ShardStep::Dir(key, meta) => on_dir(key, meta).await?,
+                        ShardStep::SplitCheck(entry) => {
+                            // One free slot should not trigger a probe on every busy shard.
+                            if pending_shards.is_empty()
+                                && probes.len() < idle.min(permits.available_permits())
                             {
-                                let idle_slots = max_conc.saturating_sub(in_flight.len() + 1);
-                                self.try_split_shard(
-                                    &mut shard,
-                                    &mut nodes,
-                                    &mut pending_shards,
-                                    &root_prefix,
-                                    idle_slots,
-                                    allow_range_coalescing,
-                                    native_start_after,
-                                )
-                                .await?;
+                                probes.push(planner.probe(shard, permit, entry));
+                                continue;
                             }
-                            in_flight.push(poll_shard(shard, permit));
-                        }
-                        ShardStep::SplitCheck => {
-                            if allow_dynamic_split
-                                && pending_shards.is_empty()
-                                && in_flight.len() + 1 < max_conc
-                                && permits.available_permits() > 0
-                                && shard.ready.is_empty()
-                                && shard.entries_since_split >= config.dynamic_split_min_entries
-                            {
-                                let idle_slots = max_conc.saturating_sub(in_flight.len() + 1);
-                                self.try_split_shard(
-                                    &mut shard,
-                                    &mut nodes,
-                                    &mut pending_shards,
-                                    &root_prefix,
-                                    idle_slots,
-                                    allow_range_coalescing,
-                                    native_start_after,
-                                )
-                                .await?;
-                            } else {
-                                shard.entries_since_split = 0;
-                            }
-                            in_flight.push(poll_shard(shard, permit));
                         }
                         ShardStep::Done => {
                             let parent_idx = shard.parent_idx;
-                            let shard_total = shard.shard_total;
                             drop(permit);
-                            nodes[parent_idx].meta += shard_total;
+                            nodes[parent_idx].meta += shard.completed_top_meta;
                             nodes[parent_idx].pending_children -= 1;
                             if nodes[parent_idx].pending_children == 0 {
                                 finish_node(&mut nodes, parent_idx, max_depth, &mut on_dir).await?;
                             }
+                            continue;
                         }
                     }
+                    in_flight.push(poll_shard(shard, permit));
                 }
                 permit_res = permits.clone().acquire_owned(),
-                    if in_flight.len() < max_conc && !pending_shards.is_empty() =>
+                    if idle > 0 && !pending_shards.is_empty() =>
                 {
                     let permit = permit_res.expect("concurrency semaphore closed unexpectedly");
                     if let Some(spec) = pending_shards.pop_front() {
@@ -548,251 +519,6 @@ impl ObjectStorageBackend {
         }
 
         Ok(nodes[0].meta.clone())
-    }
-
-    /// Shallow-lists direct children of `dir_op` strictly at or after
-    /// `min_inclusive` (using `start_after(start_after_hint)` when supported by
-    /// the backend) and strictly before `end_exclusive`.
-    ///
-    /// Returns `ProbeOutcome::FlatLeaf` without consuming the whole directory if
-    /// more than [`DYNAMIC_SPLIT_FLAT_LEAF_FILE_LIMIT`] direct files are seen
-    /// with zero subdirectories, avoiding wasted probes on flat leaf dirs.
-    async fn list_dir_after(
-        &self,
-        dir_op: &str,
-        start_after_hint: &str,
-        min_inclusive: &str,
-        end_exclusive: &str,
-        root_prefix: &str,
-        use_server_start_after: bool,
-    ) -> Result<ProbeOutcome> {
-        let mut req = self.operator.lister_with(dir_op).recursive(false);
-        if use_server_start_after {
-            req = req.start_after(start_after_hint);
-        }
-        let mut lister = req.await?;
-
-        let mut files = DirMetadata::default();
-        let mut subdirs = Vec::new();
-        let mut direct_files: usize = 0;
-
-        while let Some(entry) = lister.try_next().await? {
-            let path = entry.path();
-            if path >= end_exclusive {
-                break;
-            }
-            if path == dir_op || path < min_inclusive {
-                continue;
-            }
-
-            if let Some(filter) = &self.filter {
-                let url = format!("{}/{}", self.root, path.trim_end_matches('/'));
-                if !filter(&url) {
-                    continue;
-                }
-            }
-
-            if entry.metadata().is_dir() {
-                let op_dir = if path.ends_with('/') {
-                    path.to_owned()
-                } else {
-                    format!("{path}/")
-                };
-                let rel_path = op_dir
-                    .strip_prefix(root_prefix)
-                    .unwrap_or(&op_dir)
-                    .trim_matches('/')
-                    .to_owned();
-                if !rel_path.is_empty() {
-                    let url = format!("{}/{}", self.root, op_dir.trim_end_matches('/'));
-                    subdirs.push(ChildSubdir {
-                        url,
-                        operator_dir: op_dir,
-                        rel_path,
-                    });
-                }
-            } else {
-                direct_files += 1;
-                if subdirs.is_empty() && direct_files > DYNAMIC_SPLIT_FLAT_LEAF_FILE_LIMIT {
-                    return Ok(ProbeOutcome::FlatLeaf);
-                }
-                if let Some(info) = entry_info(&self.operator, &entry).await? {
-                    info.add_to(&mut files);
-                }
-            }
-        }
-
-        subdirs.sort_by(|a, b| a.operator_dir.cmp(&b.operator_dir));
-        Ok(ProbeOutcome::Listed { files, subdirs })
-    }
-
-    /// Attempts to dynamically split an active tail `shard` when other worker
-    /// slots are idle by promoting its shallowest active directory into an
-    /// `ExpandedNode`, shallow-probing remaining siblings after the shard's
-    /// current child cursor, and spawning new shards for idle workers.
-    ///
-    /// Drills up to [`DYNAMIC_SPLIT_MAX_DRILL_DEPTH`] levels through
-    /// single-child chains so a deep bottleneck like `a/b/c/huge/` splits in
-    /// one trigger without waiting for another `dynamic_split_min_entries`.
-    #[allow(clippy::too_many_arguments)]
-    async fn try_split_shard(
-        &self,
-        shard: &mut ShardStream,
-        nodes: &mut Vec<ExpandedNode>,
-        pending_shards: &mut VecDeque<ShardSpec>,
-        root_prefix: &str,
-        idle_slots: usize,
-        allow_range_coalescing: bool,
-        native_start_after: bool,
-    ) -> Result<()> {
-        shard.entries_since_split = 0;
-
-        for _ in 0..DYNAMIC_SPLIT_MAX_DRILL_DEPTH {
-            // Identify the candidate directory `d_rel` (`d_op`) to promote and
-            // its active child prefix `c_op` that `shard` is currently inside.
-            let (from_stack, d_rel, d_op, c_op) = if let Some((front_rel, _)) = shard.stack.first()
-            {
-                let d_rel = front_rel.clone();
-                let d_op = operator_dir_for_rel(root_prefix, &d_rel);
-                let c_op = if let Some((child_rel, _)) = shard.stack.get(1) {
-                    operator_dir_for_rel(root_prefix, child_rel)
-                } else {
-                    let Some(last) = shard.last_entry_path.as_deref() else {
-                        break;
-                    };
-                    let Some(seg) = next_child_component(&d_op, last) else {
-                        break;
-                    };
-                    format!("{d_op}{seg}/")
-                };
-                (true, d_rel, d_op, c_op)
-            } else {
-                // `shard.stack` is empty (clamped by `max_depth`): derive both
-                // `d_op` (direct child of `shard.parent_rel`) and `c_op`
-                // (direct child of `d_op`) from `last_entry_path`.
-                let Some(last) = shard.last_entry_path.as_deref() else {
-                    break;
-                };
-                let parent_op = &nodes[shard.parent_idx].operator_dir;
-                let parent_prefix = if parent_op == "/" {
-                    ""
-                } else {
-                    parent_op.as_str()
-                };
-                let Some(d_seg) = next_child_component(parent_prefix, last) else {
-                    break;
-                };
-                let d_op = format!("{parent_prefix}{d_seg}/");
-                let Some(c_seg) = next_child_component(&d_op, last) else {
-                    break;
-                };
-                let c_op = format!("{d_op}{c_seg}/");
-                let d_rel = if shard.parent_rel.is_empty() {
-                    d_seg.to_owned()
-                } else {
-                    format!("{}/{d_seg}", shard.parent_rel)
-                };
-                (false, d_rel, d_op, c_op)
-            };
-
-            if shard.probed_dir_op.as_deref() == Some(d_op.as_str()) {
-                break;
-            }
-
-            let d_end = replace_trailing_slash_with_zero(&d_op);
-            let c_end = replace_trailing_slash_with_zero(&c_op);
-            let eff_d_end = min_bound(&d_end, shard.end_exclusive.as_deref());
-            let eff_c_end = min_bound(&c_end, shard.end_exclusive.as_deref());
-
-            // Use `c_op` (ends with `'/'`) as `start_after` so a direct file
-            // literally named `c_end` (ends with `'0'`) is NOT skipped, while
-            // filtering `>= c_end` skips `c_op` and everything inside `c_op`.
-            let ProbeOutcome::Listed { files, subdirs } = self
-                .list_dir_after(
-                    &d_op,
-                    &c_op,
-                    &c_end,
-                    &eff_d_end,
-                    root_prefix,
-                    native_start_after,
-                )
-                .await?
-            else {
-                shard.probed_dir_op = Some(d_op);
-                break;
-            };
-
-            let old_parent_idx = shard.parent_idx;
-            let old_parent_rel = shard.parent_rel.clone();
-            let old_end_exclusive = shard.end_exclusive.clone();
-
-            let has_sibling_tail = shard.list_prefix != d_op
-                && old_end_exclusive
-                    .as_deref()
-                    .is_none_or(|e| d_end.as_str() < e);
-
-            // Promote `d_rel` into a new `ExpandedNode` under `old_parent_idx`.
-            let (completed_top, mut node_meta) = if from_stack {
-                let (completed, _rel, front_meta) = shard.promote_stack_front();
-                (completed, front_meta)
-            } else {
-                let completed = std::mem::take(&mut shard.completed_top_meta);
-                shard.shard_total = DirMetadata::default();
-                (completed, DirMetadata::default())
-            };
-            nodes[old_parent_idx].meta += completed_top;
-
-            let direct_file_count = files.file_count;
-            node_meta += files;
-
-            let node_d_idx = nodes.len();
-            nodes.push(ExpandedNode {
-                rel_path: d_rel.clone(),
-                operator_dir: d_op.clone(),
-                parent: Some(old_parent_idx),
-                meta: node_meta,
-                direct_file_count,
-                pending_children: 1, // `shard` itself (shrunk to `< eff_c_end`)
-            });
-
-            if has_sibling_tail {
-                pending_shards.push_back(ShardSpec {
-                    parent_idx: old_parent_idx,
-                    parent_rel: old_parent_rel,
-                    list_prefix: shard.list_prefix.clone(),
-                    start_after: Some(d_end),
-                    use_server_start_after: native_start_after,
-                    end_exclusive: old_end_exclusive.clone(),
-                    initial_dir_rel: None,
-                });
-                nodes[old_parent_idx].pending_children += 1;
-            }
-
-            // Shrink `shard` to stay under `node_d_idx` and stop at `eff_c_end`.
-            shard.parent_idx = node_d_idx;
-            shard.parent_rel = d_rel;
-            shard.end_exclusive = Some(eff_c_end);
-
-            let spawned = plan_split_child_shards(
-                &nodes[node_d_idx],
-                node_d_idx,
-                subdirs,
-                &c_end,
-                &eff_d_end,
-                old_end_exclusive.as_deref(),
-                idle_slots.saturating_mul(2).max(2),
-                allow_range_coalescing,
-                native_start_after,
-                pending_shards,
-            );
-            nodes[node_d_idx].pending_children += spawned;
-
-            if !pending_shards.is_empty() {
-                break;
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -1013,7 +739,7 @@ fn plan_shards(
             && parent_direct_files <= (count as u64).saturating_mul(4);
 
         if coalesce_parent {
-            nodes[parent_idx].pending_children = target_ranges;
+            nodes[parent_idx].pending_children += target_ranges;
             for r in 0..target_ranges {
                 let lo = r * count / target_ranges;
                 let hi = (r + 1) * count / target_ranges;
@@ -1032,7 +758,7 @@ fn plan_shards(
                 });
             }
         } else {
-            nodes[parent_idx].pending_children = count;
+            nodes[parent_idx].pending_children += count;
             for sub in subdirs {
                 shards.push_back(ShardSpec {
                     parent_idx,
@@ -1048,101 +774,4 @@ fn plan_shards(
     }
 
     shards
-}
-
-enum ProbeOutcome {
-    Listed {
-        files: DirMetadata,
-        subdirs: Vec<ChildSubdir>,
-    },
-    FlatLeaf,
-}
-
-fn operator_dir_for_rel(root_prefix: &str, rel: &str) -> String {
-    format!("{root_prefix}{rel}/")
-}
-
-/// Extracts the first directory component strictly beneath `dir_prefix` in
-/// `entry_path`, if `entry_path` lies inside a subdirectory of `dir_prefix`.
-fn next_child_component<'a>(dir_prefix: &str, entry_path: &'a str) -> Option<&'a str> {
-    let rest = entry_path.strip_prefix(dir_prefix)?;
-    let (seg, _) = rest.split_once('/')?;
-    (!seg.is_empty()).then_some(seg)
-}
-
-fn min_bound(a: &str, b: Option<&str>) -> String {
-    match b {
-        Some(b) if b < a => b.to_owned(),
-        _ => a.to_owned(),
-    }
-}
-
-/// Plans shards for `subdirs` discovered during a dynamic tail-split of
-/// `parent_node`, returning the number of shards appended to `pending_shards`.
-#[allow(clippy::too_many_arguments)]
-fn plan_split_child_shards(
-    parent_node: &ExpandedNode,
-    parent_idx: usize,
-    subdirs: Vec<ChildSubdir>,
-    c_end: &str,
-    eff_d_end: &str,
-    old_end_exclusive: Option<&str>,
-    target_ranges: usize,
-    allow_range_coalescing: bool,
-    use_server_start_after: bool,
-    pending_shards: &mut VecDeque<ShardSpec>,
-) -> usize {
-    let count = subdirs.len();
-    if count == 0 {
-        return 0;
-    }
-
-    let coalesce = allow_range_coalescing
-        && target_ranges < count
-        && parent_node.direct_file_count <= (count as u64).saturating_mul(4);
-
-    if coalesce {
-        let ranges = target_ranges.max(1);
-        for r in 0..ranges {
-            let lo = r * count / ranges;
-            let hi = (r + 1) * count / ranges;
-            let start_after = if lo == 0 {
-                c_end.to_owned()
-            } else {
-                replace_trailing_slash_with_zero(&subdirs[lo - 1].operator_dir)
-            };
-            let end_exclusive = if hi < count {
-                replace_trailing_slash_with_zero(&subdirs[hi - 1].operator_dir)
-            } else {
-                eff_d_end.to_owned()
-            };
-            pending_shards.push_back(ShardSpec {
-                parent_idx,
-                parent_rel: parent_node.rel_path.clone(),
-                list_prefix: parent_node.operator_dir.clone(),
-                start_after: Some(start_after),
-                use_server_start_after,
-                end_exclusive: Some(end_exclusive),
-                initial_dir_rel: None,
-            });
-        }
-        ranges
-    } else {
-        for sub in subdirs {
-            let sub_end = replace_trailing_slash_with_zero(&sub.operator_dir);
-            let end_exclusive = old_end_exclusive
-                .filter(|e| *e < sub_end.as_str())
-                .map(str::to_owned);
-            pending_shards.push_back(ShardSpec {
-                parent_idx,
-                parent_rel: parent_node.rel_path.clone(),
-                list_prefix: sub.operator_dir,
-                start_after: None,
-                use_server_start_after: false,
-                end_exclusive,
-                initial_dir_rel: Some(sub.rel_path),
-            });
-        }
-        count
-    }
 }

@@ -702,3 +702,52 @@ async fn dynamic_tail_split_handles_flat_leaf_and_entry_filter() {
     assert_eq!(root_meta, split_out[""]);
     assert_bottom_up_order(&order);
 }
+
+#[tokio::test]
+async fn filtered_tail_does_not_reopen_completed_directory() {
+    let base = backend(&[("a/b/1", 1), ("a/b/2", 2), ("a/b/skip", 3)])
+        .await
+        .with_filter(|url| !url.ends_with("/skip"));
+    let config = ShardPlanConfig {
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 3,
+        force_dynamic_tail_split: true,
+        ..ShardPlanConfig::FLAT
+    };
+    let mut dirs = Vec::new();
+    let total = base
+        .scan_sharded(base.root(), 4, config, |key, _| {
+            dirs.push(key);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(dirs, ["a/b", "a", ""]);
+    assert_eq!(total.file_count, 2);
+}
+
+#[tokio::test]
+async fn slow_probe_does_not_stall_another_recursive_scan() {
+    // The probe on a/ and the scan of b/ must both be polled to make progress.
+    let op = Operator::new(Memory::default())
+        .unwrap()
+        .layer(TimestampLayer::rendezvous(("a/", false), ("b/", true)));
+    for key in ["a/x/1", "a/x/2", "a/y/1", "b/1"] {
+        op.write(key, "x").await.unwrap();
+    }
+    let permits = Arc::new(Semaphore::new(3));
+    let base = ObjectStorageBackend::new(op).with_concurrency_limiter(permits.clone());
+    let config = ShardPlanConfig {
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 2,
+        force_dynamic_tail_split: true,
+        ..ShardPlanConfig::FLAT
+    };
+    let scan = base.scan_sharded(base.root(), 3, config, |_, _| std::future::ready(Ok(())));
+    let total = tokio::time::timeout(std::time::Duration::from_secs(3), scan)
+        .await
+        .expect("probe blocked the recursive scan")
+        .unwrap();
+    assert_eq!(total.file_count, 4);
+    assert_eq!(permits.available_permits(), 3);
+}

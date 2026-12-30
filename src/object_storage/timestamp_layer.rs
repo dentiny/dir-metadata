@@ -11,11 +11,29 @@ use opendal::{Capability, OperationContext};
 /// Test layer that attaches deterministic `last_modified` timestamps to
 /// entries returned by `Memory` (which doesn't store timestamps).
 #[derive(Debug, Clone)]
-pub(crate) struct TimestampLayer(Arc<HashMap<String, Timestamp>>);
+pub(crate) struct TimestampLayer {
+    times: Arc<HashMap<String, Timestamp>>,
+    gates: Arc<HashMap<(String, bool), Arc<tokio::sync::Barrier>>>,
+}
 
 impl TimestampLayer {
     pub(crate) fn new(times: HashMap<String, Timestamp>) -> Self {
-        Self(Arc::new(times))
+        Self {
+            times: Arc::new(times),
+            gates: Arc::default(),
+        }
+    }
+
+    /// Synchronize the first reads of two listings to test concurrent progress.
+    pub(crate) fn rendezvous(a: (&str, bool), b: (&str, bool)) -> Self {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        Self {
+            times: Arc::default(),
+            gates: Arc::new(HashMap::from([
+                ((a.0.to_owned(), a.1), barrier.clone()),
+                ((b.0.to_owned(), b.1), barrier),
+            ])),
+        }
     }
 }
 
@@ -23,24 +41,30 @@ impl Layer for TimestampLayer {
     fn apply_service(&self, inner: Servicer) -> Servicer {
         Arc::new(TimestampService {
             inner,
-            times: Arc::clone(&self.0),
+            times: Arc::clone(&self.times),
+            gates: self.gates.clone(),
         })
     }
 }
 
 #[derive(Debug)]
 struct TimestampService {
+    gates: Arc<HashMap<(String, bool), Arc<tokio::sync::Barrier>>>,
     inner: Servicer,
     times: Arc<HashMap<String, Timestamp>>,
 }
 
 struct TimestampLister {
+    gate: Option<Arc<tokio::sync::Barrier>>,
     inner: oio::Lister,
     times: Arc<HashMap<String, Timestamp>>,
 }
 
 impl oio::List for TimestampLister {
     async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+        if let Some(gate) = self.gate.take() {
+            gate.wait().await;
+        }
         let Some(entry) = self.inner.next().await? else {
             return Ok(None);
         };
@@ -125,6 +149,10 @@ impl Service for TimestampService {
         args: OpList,
     ) -> opendal::Result<Self::Lister> {
         Ok(TimestampLister {
+            gate: self
+                .gates
+                .get(&(path.to_owned(), args.recursive()))
+                .cloned(),
             inner: self.inner.list(ctx, path, args)?,
             times: Arc::clone(&self.times),
         })
