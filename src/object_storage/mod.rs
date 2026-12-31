@@ -4,9 +4,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use futures::stream::{FuturesUnordered, StreamExt};
 use opendal::Operator;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinError, JoinSet};
 
 use crate::backend::EntryFilter;
 use crate::{Backend, DirCache, DirMetadata, Error, Listing, Result};
@@ -18,7 +18,7 @@ mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
-use shard_stream::{ShardSpec, ShardStep, ShardStream, entry_info, path_depth, poll_shard};
+use shard_stream::{ShardBatchOutcome, ShardSpec, ShardStream, entry_info, path_depth, poll_shard};
 use tail_split::SplitPlanner;
 
 /// Maximum directory levels below `root` to shallow-list in
@@ -428,18 +428,20 @@ impl ObjectStorageBackend {
             native_start_after,
         );
 
-        // Phase 2: Stream recursive shards concurrently under the semaphore.
-        let mut in_flight = FuturesUnordered::new();
+        // Phase 2: Stream recursive shards across Tokio worker threads under
+        // the semaphore so XML deserialization and metadata aggregation scale
+        // across all CPU cores instead of serializing on a single task.
+        let mut in_flight = JoinSet::new();
 
         // A probe borrows its shard's slot and permit. Keep polling other
         // scans while the probe waits for storage, even with a shared limiter.
         let planner = SplitPlanner {
-            backend: self,
-            root_prefix: &root_prefix,
+            backend: self.clone(),
+            root_prefix: Arc::from(root_prefix.as_str()),
             native_start_after,
             allow_range_coalescing,
         };
-        let mut probes = FuturesUnordered::new();
+        let mut probes = JoinSet::new();
 
         loop {
             while in_flight.len() + probes.len() < max_conc && !pending_shards.is_empty() {
@@ -456,7 +458,7 @@ impl ObjectStorageBackend {
                         max_depth,
                         split_check_entries,
                     );
-                    in_flight.push(poll_shard(shard, permit));
+                    in_flight.spawn(poll_shard(shard, permit));
                 }
             }
 
@@ -467,25 +469,28 @@ impl ObjectStorageBackend {
             }
 
             tokio::select! {
-                Some(result) = probes.next(), if !probes.is_empty() => {
-                    let (mut shard, permit, plans) = result?;
+                Some(result) = probes.join_next(), if !probes.is_empty() => {
+                    let (mut shard, permit, plans) = result.map_err(join_error)??;
                     planner.apply(plans, &mut shard, &mut nodes, &mut pending_shards, idle);
-                    in_flight.push(poll_shard(shard, permit));
+                    in_flight.spawn(poll_shard(shard, permit));
                 }
-                Some(res) = in_flight.next(), if !in_flight.is_empty() => {
-                    let (shard, permit, step) = res?;
-                    match step {
-                        ShardStep::Dir(key, meta) => on_dir(key, meta).await?,
-                        ShardStep::SplitCheck(entry) => {
+                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    let (shard, permit, batch) = res.map_err(join_error)??;
+                    for (key, meta) in batch.dirs {
+                        on_dir(key, meta).await?;
+                    }
+                    match batch.outcome {
+                        ShardBatchOutcome::More => {}
+                        ShardBatchOutcome::SplitCheck(entry) => {
                             // One free slot should not trigger a probe on every busy shard.
                             if pending_shards.is_empty()
                                 && probes.len() < idle.min(permits.available_permits())
                             {
-                                probes.push(planner.probe(shard, permit, entry));
+                                probes.spawn(planner.clone().probe(shard, permit, entry));
                                 continue;
                             }
                         }
-                        ShardStep::Done => {
+                        ShardBatchOutcome::Done => {
                             let parent_idx = shard.parent_idx;
                             drop(permit);
                             nodes[parent_idx].meta += shard.completed_top_meta;
@@ -496,7 +501,7 @@ impl ObjectStorageBackend {
                             continue;
                         }
                     }
-                    in_flight.push(poll_shard(shard, permit));
+                    in_flight.spawn(poll_shard(shard, permit));
                 }
                 permit_res = permits.clone().acquire_owned(),
                     if idle > 0 && !pending_shards.is_empty() =>
@@ -512,7 +517,7 @@ impl ObjectStorageBackend {
                             max_depth,
                             split_check_entries,
                         );
-                        in_flight.push(poll_shard(shard, permit));
+                        in_flight.spawn(poll_shard(shard, permit));
                     }
                 }
             }
@@ -612,8 +617,18 @@ struct ChildSubdir {
     rel_path: String,
 }
 
+fn join_error(err: JoinError) -> Error {
+    if err.is_panic() {
+        std::panic::resume_unwind(err.into_panic());
+    }
+    Error::Io {
+        path: std::path::PathBuf::new(),
+        source: std::io::Error::other(err),
+    }
+}
+
 async fn list_one_with_permit(
-    backend: &ObjectStorageBackend,
+    backend: ObjectStorageBackend,
     node_idx: usize,
     url: String,
     permit: OwnedSemaphorePermit,
@@ -630,7 +645,7 @@ async fn list_level_concurrent(
     permits: &Arc<Semaphore>,
 ) -> Result<Vec<(usize, Listing)>> {
     let mut pending = level.iter().cloned().collect::<VecDeque<_>>();
-    let mut in_flight = FuturesUnordered::new();
+    let mut in_flight = JoinSet::new();
     let mut results = Vec::with_capacity(level.len());
 
     loop {
@@ -639,7 +654,7 @@ async fn list_level_concurrent(
                 break;
             };
             if let Some((node_idx, url)) = pending.pop_front() {
-                in_flight.push(list_one_with_permit(backend, node_idx, url, permit));
+                in_flight.spawn(list_one_with_permit(backend.clone(), node_idx, url, permit));
             }
         }
 
@@ -649,15 +664,15 @@ async fn list_level_concurrent(
 
         tokio::select! {
             biased;
-            Some(res) = in_flight.next(), if !in_flight.is_empty() => {
-                results.push(res?);
+            Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                results.push(res.map_err(join_error)??);
             }
             permit_res = permits.clone().acquire_owned(),
                 if in_flight.len() < max_conc && !pending.is_empty() =>
             {
                 let permit = permit_res.expect("concurrency semaphore closed unexpectedly");
                 if let Some((node_idx, url)) = pending.pop_front() {
-                    in_flight.push(list_one_with_permit(backend, node_idx, url, permit));
+                    in_flight.spawn(list_one_with_permit(backend.clone(), node_idx, url, permit));
                 }
             }
         }

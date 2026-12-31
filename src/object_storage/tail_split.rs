@@ -5,9 +5,10 @@ use super::*;
 const MAX_PROBE_ENTRIES: usize = 4_096;
 const MAX_DRILL_DEPTH: usize = 4;
 
-pub(super) struct SplitPlanner<'a> {
-    pub(super) backend: &'a ObjectStorageBackend,
-    pub(super) root_prefix: &'a str,
+#[derive(Clone)]
+pub(super) struct SplitPlanner {
+    pub(super) backend: ObjectStorageBackend,
+    pub(super) root_prefix: Arc<str>,
     pub(super) native_start_after: bool,
     pub(super) allow_range_coalescing: bool,
 }
@@ -20,17 +21,17 @@ pub(super) struct SplitPlan {
     subdirs: Vec<ChildSubdir>,
 }
 
-impl SplitPlanner<'_> {
+impl SplitPlanner {
     // Only the paused shard is owned across awaits. Node indices remain stable
     // because an outstanding shard keeps its ancestors alive.
     pub(super) async fn probe(
-        &self,
+        self,
         mut shard: ShardStream,
         permit: OwnedSemaphorePermit,
         entry: opendal::Entry,
     ) -> Result<(ShardStream, OwnedSemaphorePermit, Vec<SplitPlan>)> {
         let mut plans = Vec::new();
-        let mut parent = self.root_prefix.to_owned();
+        let mut parent = self.root_prefix.to_string();
         if !shard.parent_rel.is_empty() {
             parent.push_str(&shard.parent_rel);
             parent.push('/');
@@ -86,8 +87,8 @@ impl SplitPlanner<'_> {
         min_inclusive: &str,
         end_exclusive: &str,
     ) -> Result<Option<(DirMetadata, Vec<ChildSubdir>)>> {
-        let root_prefix = self.root_prefix;
-        let backend = self.backend;
+        let root_prefix = self.root_prefix.as_ref();
+        let backend = &self.backend;
         let mut req = backend.operator.lister_with(dir_op).recursive(false);
         if self.native_start_after {
             req = req.start_after(start_after_hint);
@@ -258,8 +259,8 @@ mod tests {
         }
         let backend = ObjectStorageBackend::new(op).with_filter(|url| !url.contains("/z"));
         let planner = SplitPlanner {
-            backend: &backend,
-            root_prefix: "",
+            backend,
+            root_prefix: Arc::from(""),
             native_start_after: false,
             allow_range_coalescing: true,
         };

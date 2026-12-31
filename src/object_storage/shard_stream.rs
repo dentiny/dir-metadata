@@ -121,15 +121,28 @@ pub(super) fn clamp_path_depth(path: &str, max_depth: Option<usize>) -> &str {
     path
 }
 
-/// Result of advancing a [`ShardStream`] by one step.
-pub(super) enum ShardStep {
-    /// A completed directory ready to emit bottom-up.
-    Dir(String, DirMetadata),
+/// Maximum completed directories accumulated per spawned shard poll before
+/// yielding them back to the coordinator for `on_dir` emission. Amortizes
+/// `tokio::task::JoinSet` spawn overhead across hundreds of directories while
+/// keeping per-task memory bounded.
+const SHARD_POLL_BATCH_DIRS: usize = 256;
+
+/// Outcome of advancing a [`ShardStream`] by one batch.
+pub(super) enum ShardBatchOutcome {
+    /// Filled the per-poll directory batch; keep polling.
+    More,
     /// Only a live, accepted entry can trigger a split. Moving the entry
     /// avoids copying a path for every object or retaining a stale EOF cursor.
     SplitCheck(Entry),
     /// Shard reached EOF and drained all completed directories.
     Done,
+}
+
+/// Batch of completed directories plus the next coordinator action produced by
+/// one spawned [`poll_shard`] step.
+pub(super) struct ShardBatch {
+    pub(super) dirs: Vec<(String, DirMetadata)>,
+    pub(super) outcome: ShardBatchOutcome,
 }
 
 /// Specification for one recursive `ListObjectsV2` shard stream.
@@ -260,13 +273,26 @@ impl ShardStream {
         }
     }
 
-    async fn next_step(&mut self) -> Result<ShardStep> {
+    async fn next_batch(&mut self, max_dirs: usize) -> Result<ShardBatch> {
+        let mut dirs = Vec::new();
         loop {
-            if let Some((key, meta)) = self.ready.pop_front() {
-                return Ok(ShardStep::Dir(key, meta));
+            while dirs.len() < max_dirs {
+                let Some(done) = self.ready.pop_front() else {
+                    break;
+                };
+                dirs.push(done);
+            }
+            if dirs.len() >= max_dirs {
+                return Ok(ShardBatch {
+                    dirs,
+                    outcome: ShardBatchOutcome::More,
+                });
             }
             if self.eof {
-                return Ok(ShardStep::Done);
+                return Ok(ShardBatch {
+                    dirs,
+                    outcome: ShardBatchOutcome::Done,
+                });
             }
             let lister = match &mut self.lister {
                 Some(lister) => lister,
@@ -347,7 +373,10 @@ impl ShardStream {
                         && self.entries_since_split >= self.split_check_entries
                     {
                         self.entries_since_split = 0;
-                        return Ok(ShardStep::SplitCheck(entry));
+                        return Ok(ShardBatch {
+                            dirs,
+                            outcome: ShardBatchOutcome::SplitCheck(entry),
+                        });
                     }
                 }
                 None => {
@@ -364,7 +393,7 @@ impl ShardStream {
 pub(super) async fn poll_shard(
     mut shard: ShardStream,
     permit: OwnedSemaphorePermit,
-) -> Result<(ShardStream, OwnedSemaphorePermit, ShardStep)> {
-    let step = shard.next_step().await?;
-    Ok((shard, permit, step))
+) -> Result<(ShardStream, OwnedSemaphorePermit, ShardBatch)> {
+    let batch = shard.next_batch(SHARD_POLL_BATCH_DIRS).await?;
+    Ok((shard, permit, batch))
 }
