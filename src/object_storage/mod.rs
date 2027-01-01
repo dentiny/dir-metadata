@@ -18,7 +18,10 @@ mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
-use shard_stream::{ShardBatchOutcome, ShardSpec, ShardStream, entry_info, path_depth, poll_shard};
+use shard_stream::{
+    EndBound, EntryInfo, ShardBatchOutcome, ShardSpec, ShardStream, entry_info, passes_filter,
+    path_depth, poll_shard,
+};
 use tail_split::SplitPlanner;
 
 /// Maximum directory levels below `root` to shallow-list in
@@ -105,6 +108,8 @@ struct ShardPlanConfig {
     force_range_coalescing: bool,
     #[cfg(test)]
     force_dynamic_tail_split: bool,
+    #[cfg(test)]
+    max_probe_entries_override: Option<usize>,
 }
 
 impl ShardPlanConfig {
@@ -119,6 +124,8 @@ impl ShardPlanConfig {
         force_range_coalescing: false,
         #[cfg(test)]
         force_dynamic_tail_split: false,
+        #[cfg(test)]
+        max_probe_entries_override: None,
     };
 
     fn from_hybrid(config: HybridConfig) -> Self {
@@ -133,6 +140,8 @@ impl ShardPlanConfig {
             force_range_coalescing: false,
             #[cfg(test)]
             force_dynamic_tail_split: false,
+            #[cfg(test)]
+            max_probe_entries_override: None,
         }
     }
 }
@@ -435,12 +444,26 @@ impl ObjectStorageBackend {
 
         // A probe borrows its shard's slot and permit. Keep polling other
         // scans while the probe waits for storage, even with a shared limiter.
-        let planner = SplitPlanner {
-            backend: self.clone(),
-            root_prefix: Arc::from(root_prefix.as_str()),
+        #[cfg(test)]
+        let planner = {
+            let mut p = SplitPlanner::new(
+                self.clone(),
+                Arc::from(root_prefix.as_str()),
+                native_start_after,
+                allow_range_coalescing,
+            );
+            if let Some(limit) = config.max_probe_entries_override {
+                p.max_probe_entries = limit;
+            }
+            p
+        };
+        #[cfg(not(test))]
+        let planner = SplitPlanner::new(
+            self.clone(),
+            Arc::from(root_prefix.as_str()),
             native_start_after,
             allow_range_coalescing,
-        };
+        );
         let mut probes = JoinSet::new();
 
         loop {
@@ -483,10 +506,15 @@ impl ObjectStorageBackend {
                         ShardBatchOutcome::More => {}
                         ShardBatchOutcome::SplitCheck(entry) => {
                             // One free slot should not trigger a probe on every busy shard.
-                            if pending_shards.is_empty()
-                                && probes.len() < idle.min(permits.available_permits())
-                            {
-                                probes.spawn(planner.clone().probe(shard, permit, entry));
+                            let free_slots = idle.min(permits.available_permits());
+                            if pending_shards.is_empty() && probes.len() < free_slots {
+                                let target_splits = free_slots.clamp(2, 64);
+                                probes.spawn(planner.clone().probe(
+                                    shard,
+                                    permit,
+                                    entry,
+                                    target_splits,
+                                ));
                                 continue;
                             }
                         }
@@ -760,16 +788,20 @@ fn plan_shards(
                 let hi = (r + 1) * count / target_ranges;
                 let start_after = (lo > 0)
                     .then(|| replace_trailing_slash_with_zero(&subdirs[lo - 1].operator_dir));
-                let end_exclusive = (hi < count)
-                    .then(|| replace_trailing_slash_with_zero(&subdirs[hi - 1].operator_dir));
+                let end_bound = (hi < count).then(|| {
+                    EndBound::Exclusive(replace_trailing_slash_with_zero(
+                        &subdirs[hi - 1].operator_dir,
+                    ))
+                });
                 shards.push_back(ShardSpec {
                     parent_idx,
                     parent_rel: parent_rel.clone(),
                     list_prefix: parent_op_dir.clone(),
                     start_after,
                     use_server_start_after,
-                    end_exclusive,
+                    end_bound,
                     initial_dir_rel: None,
+                    include_parent_files: false,
                 });
             }
         } else {
@@ -781,8 +813,9 @@ fn plan_shards(
                     list_prefix: sub.operator_dir,
                     start_after: None,
                     use_server_start_after: false,
-                    end_exclusive: None,
+                    end_bound: None,
                     initial_dir_rel: Some(sub.rel_path),
+                    include_parent_files: false,
                 });
             }
         }

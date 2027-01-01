@@ -361,6 +361,7 @@ async fn hybrid_mode_matches_flat_with_filter_and_range_coalescing() {
         dynamic_split_min_entries: 8,
         force_range_coalescing: true,
         force_dynamic_tail_split: true,
+        max_probe_entries_override: None,
     };
     let root_meta = base
         .scan_sharded(&sub, 4, config, |key, meta| {
@@ -521,6 +522,7 @@ async fn dynamic_tail_split_matches_flat_on_deep_skewed_tree() {
             dynamic_split_min_entries: 4,
             force_range_coalescing: force_coalesce,
             force_dynamic_tail_split: true,
+            max_probe_entries_override: None,
         };
         let root_meta = base
             .scan_sharded(&root, 8, config, |key, meta| {
@@ -582,6 +584,7 @@ async fn dynamic_tail_split_coalesced_range_and_boundary_filenames() {
         dynamic_split_min_entries: 3,
         force_range_coalescing: true,
         force_dynamic_tail_split: true,
+        max_probe_entries_override: None,
     };
     let root_meta = base
         .scan_sharded(&sub, 6, config, |key, meta| {
@@ -634,6 +637,7 @@ async fn dynamic_tail_split_respects_max_depth() {
             dynamic_split_min_entries: 4,
             force_range_coalescing: force_coalesce,
             force_dynamic_tail_split: true,
+            max_probe_entries_override: None,
         };
         let root_meta = base
             .scan_sharded(&root, 8, config, |key, meta| {
@@ -688,6 +692,7 @@ async fn dynamic_tail_split_handles_flat_leaf_and_entry_filter() {
         dynamic_split_min_entries: 4,
         force_range_coalescing: true,
         force_dynamic_tail_split: true,
+        max_probe_entries_override: None,
     };
     let root_meta = base
         .scan_sharded(&root, 8, config, |key, meta| {
@@ -750,4 +755,174 @@ async fn slow_probe_does_not_stall_another_recursive_scan() {
         .unwrap();
     assert_eq!(total.file_count, 4);
     assert_eq!(permits.available_permits(), 3);
+}
+
+#[tokio::test]
+async fn lexicographic_tail_split_handles_large_flat_leaf_directory() {
+    // A single flat leaf directory with many direct files (including files
+    // named identically to likely split boundaries like `part-1`, `part-01`)
+    // triggers PromoteLex and subsequent SplitRange subdivisions.
+    let mut files = vec![("tiny/x.bin".to_string(), 3usize)];
+    for i in 0..250usize {
+        files.push((format!("pretrain/flat_ds/part-{i:04}.parquet"), i + 10));
+    }
+    // Exact boundary filenames to verify inclusive/exclusive range partitioning.
+    for exact in [
+        "part-0", "part-1", "part-01", "part-02", "part-001", "part-002",
+    ] {
+        files.push((format!("pretrain/flat_ds/{exact}"), 777));
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs).await;
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    let mut order = Vec::new();
+    let mut split_out = HashMap::new();
+    let config = ShardPlanConfig {
+        max_expand_depth: 1,
+        max_expand_children_per_dir: 0,
+        max_total_expand_calls: 1,
+        coalesce_ranges: true,
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 5,
+        force_range_coalescing: true,
+        force_dynamic_tail_split: true,
+        max_probe_entries_override: None,
+    };
+    let root_meta = base
+        .scan_sharded(&root, 8, config, |key, meta| {
+            order.push(key.clone());
+            assert!(split_out.insert(key, meta).is_none(), "duplicate dir");
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+
+    assert_dir_maps_match(&split_out, &flat_res);
+    assert_eq!(root_meta, split_out[""]);
+    assert_bottom_up_order(&order);
+}
+
+#[tokio::test]
+async fn lexicographic_tail_split_falls_back_when_probe_exceeds_budget() {
+    // Wide directory whose shallow probe exceeds `max_probe_entries`, mixing
+    // subdirectories, direct files, nested subtrees, and pathological boundary
+    // filenames (`sub_000`, `wide0`).
+    let mut files = vec![("small/a.bin".to_string(), 5usize)];
+    files.push(("wide0".to_string(), 999));
+    for s in 0..32usize {
+        files.push((format!("wide/sub_{s:02}0"), 100 + s));
+        files.push((format!("wide/direct_{s:02}.txt"), 200 + s));
+        for f in 0..4usize {
+            files.push((
+                format!("wide/sub_{s:02}/nested_{f}/item_{f}.bin"),
+                s * 10 + f + 1,
+            ));
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs).await;
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    for force_coalesce in [false, true] {
+        let mut order = Vec::new();
+        let mut split_out = HashMap::new();
+        let config = ShardPlanConfig {
+            max_expand_depth: 1,
+            max_expand_children_per_dir: 0,
+            max_total_expand_calls: 1,
+            coalesce_ranges: true,
+            dynamic_tail_split: true,
+            dynamic_split_min_entries: 4,
+            force_range_coalescing: force_coalesce,
+            force_dynamic_tail_split: true,
+            max_probe_entries_override: Some(4),
+        };
+        let root_meta = base
+            .scan_sharded(&root, 8, config, |key, meta| {
+                order.push(key.clone());
+                assert!(
+                    split_out.insert(key, meta).is_none(),
+                    "duplicate dir (force_coalesce={force_coalesce})"
+                );
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+
+        assert_dir_maps_match(&split_out, &flat_res);
+        assert_eq!(root_meta, split_out[""]);
+        assert_bottom_up_order(&order);
+    }
+}
+
+#[tokio::test]
+async fn lexicographic_tail_split_nested_with_filter_and_max_depth() {
+    // Wide outer directory (exceeds probe budget -> PromoteLex) containing
+    // wide inner subdirs (nested PromoteLex + PromoteDir), boundary files
+    // (`chunk_030`), non-ASCII keys, an EntryFilter, and max_depth=2.
+    let mut files = vec![
+        ("tiny/x".to_string(), 1usize),
+        ("outer/中文/文件.bin".to_string(), 42),
+    ];
+    for c in 0..20usize {
+        files.push((format!("outer/chunk_{c:02}0"), 300 + c));
+        for i in 0..12usize {
+            files.push((
+                format!("outer/chunk_{c:02}/leaf_{i:02}.dat"),
+                c * 20 + i + 1,
+            ));
+        }
+        for s in 0..3usize {
+            files.push((
+                format!("outer/chunk_{c:02}/deep_{s}/f.bin"),
+                c * 100 + s + 1,
+            ));
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs)
+        .await
+        .with_filter(|url| !url.contains("chunk_05") && !url.ends_with("leaf_03.dat"))
+        .with_max_depth(Some(2));
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    let mut order = Vec::new();
+    let mut split_out = HashMap::new();
+    let config = ShardPlanConfig {
+        max_expand_depth: 1,
+        max_expand_children_per_dir: 0,
+        max_total_expand_calls: 1,
+        coalesce_ranges: true,
+        dynamic_tail_split: true,
+        dynamic_split_min_entries: 4,
+        force_range_coalescing: true,
+        force_dynamic_tail_split: true,
+        max_probe_entries_override: Some(3),
+    };
+    let root_meta = base
+        .scan_sharded(&root, 8, config, |key, meta| {
+            order.push(key.clone());
+            assert!(split_out.insert(key, meta).is_none(), "duplicate dir");
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+
+    assert_dir_maps_match(&split_out, &flat_res);
+    assert_eq!(root_meta, split_out[""]);
+    assert_bottom_up_order(&order);
+    assert!(split_out.keys().all(|k| path_depth(k) <= 2));
 }
