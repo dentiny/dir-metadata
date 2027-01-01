@@ -5,11 +5,11 @@ use super::*;
 
 // Count raw entries before filtering, including mixed files and prefixes.
 // A partial listing must never be committed as a complete directory.
-const MAX_PROBE_ENTRIES: usize = 4_096;
+pub(super) const MAX_PROBE_ENTRIES: usize = 4_096;
 const MAX_DRILL_DEPTH: usize = 4;
 
 #[derive(Clone)]
-pub(super) struct SplitPlanner {
+pub(super) struct ShardSplitter {
     pub(super) backend: ObjectStorageBackend,
     pub(super) root_prefix: Arc<str>,
     pub(super) native_start_after: bool,
@@ -77,7 +77,7 @@ struct PromotionSpec {
     shard_include_parent_files: bool,
 }
 
-impl SplitPlanner {
+impl ShardSplitter {
     pub(super) fn new(
         backend: ObjectStorageBackend,
         root_prefix: Arc<str>,
@@ -557,10 +557,10 @@ mod tests {
             op.write(&format!("a/z{i}"), "x").await.unwrap();
         }
         let backend = ObjectStorageBackend::new(op).with_filter(|url| !url.contains("/z"));
-        let planner = SplitPlanner::new(backend, Arc::from(""), false, true);
+        let splitter = ShardSplitter::new(backend, Arc::from(""), false, true);
         let end = EndBound::Exclusive("a0".to_owned());
         assert!(
-            planner
+            splitter
                 .list_dir_after("a/", "a/a/", "a/a0", &end)
                 .await
                 .unwrap()

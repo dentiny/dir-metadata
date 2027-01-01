@@ -926,3 +926,70 @@ async fn lexicographic_tail_split_nested_with_filter_and_max_depth() {
     assert_bottom_up_order(&order);
     assert!(split_out.keys().all(|k| path_depth(k) <= 2));
 }
+
+#[tokio::test]
+async fn phase1_overflow_at_root_and_depth1_hands_off_to_unified_splitter() {
+    // Both root (depth 0) and a depth-1 directory exceed the shallow-list
+    // entry budget, mixing flat direct files, subdirectories, and boundary
+    // filenames (`dir_000`, `part-1`).
+    let mut files = Vec::new();
+    for i in 0..80usize {
+        files.push((format!("part-{i:03}.parquet"), i + 1));
+    }
+    for exact in ["part-0", "part-1", "dir_000"] {
+        files.push((exact.to_string(), 555));
+    }
+    for d in 0..12usize {
+        for f in 0..8usize {
+            files.push((format!("dir_{d:02}/item_{f:02}.bin"), d * 100 + f + 1));
+        }
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let base = backend(&refs).await;
+    let root = base.root().to_string();
+
+    let flat_res = scan(&base.clone().with_listing_mode(ListingMode::Flat), &root, 4)
+        .await
+        .unwrap();
+
+    // Test both bucket root (`""`) and a sub-prefix root (`dir_00/`).
+    for (scan_root, expected_map) in [
+        (root.clone(), flat_res),
+        (
+            format!("{root}/dir_00"),
+            scan(
+                &base.clone().with_listing_mode(ListingMode::Flat),
+                &format!("{root}/dir_00"),
+                4,
+            )
+            .await
+            .unwrap(),
+        ),
+    ] {
+        let mut order = Vec::new();
+        let mut split_out = HashMap::new();
+        let config = ShardPlanConfig {
+            max_expand_depth: 3,
+            max_expand_children_per_dir: 100,
+            max_total_expand_calls: 100,
+            coalesce_ranges: true,
+            dynamic_tail_split: true,
+            dynamic_split_min_entries: 4,
+            force_range_coalescing: true,
+            force_dynamic_tail_split: true,
+            max_probe_entries_override: Some(3),
+        };
+        let root_meta = base
+            .scan_sharded(&scan_root, 8, config, |key, meta| {
+                order.push(key.clone());
+                assert!(split_out.insert(key, meta).is_none(), "duplicate dir");
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+
+        assert_dir_maps_match(&split_out, &expected_map);
+        assert_eq!(root_meta, split_out[""]);
+        assert_bottom_up_order(&order);
+    }
+}
