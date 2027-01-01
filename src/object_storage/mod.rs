@@ -11,6 +11,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::backend::EntryFilter;
 use crate::{Backend, DirCache, DirMetadata, Error, Listing, Result};
 
+mod lex_split;
 mod shard_stream;
 mod tail_split;
 #[cfg(test)]
