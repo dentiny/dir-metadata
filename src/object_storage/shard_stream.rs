@@ -145,6 +145,58 @@ pub(super) struct ShardBatch {
     pub(super) outcome: ShardBatchOutcome,
 }
 
+/// Upper key bound for a [`ShardStream`].
+///
+/// `Exclusive` is used for directory-prefix bounds (`replace_trailing_slash_with_zero`),
+/// while `Inclusive` is used for lexicographic range-split boundaries `B` so that
+/// `(lo, B]` and `(B, hi]` form an exact partition without dropping a direct file
+/// named literally `B`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EndBound {
+    Exclusive(String),
+    Inclusive(String),
+}
+
+impl EndBound {
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Exclusive(s) | Self::Inclusive(s) => s.as_str(),
+        }
+    }
+
+    pub(super) fn is_past(&self, path: &str) -> bool {
+        match self {
+            Self::Exclusive(e) => path >= e.as_str(),
+            Self::Inclusive(e) => path > e.as_str(),
+        }
+    }
+
+    pub(super) fn contains(&self, path: &str) -> bool {
+        !self.is_past(path)
+    }
+
+    /// Returns whether keys strictly greater than `start_after` can lie within
+    /// this bound.
+    pub(super) fn has_keys_after(&self, start_after: &str) -> bool {
+        start_after < self.as_str()
+    }
+
+    pub(super) fn min_with_exclusive(bound: Option<&Self>, excl: &str) -> Self {
+        match bound {
+            Some(b) if b.as_str() < excl => b.clone(),
+            _ => Self::Exclusive(excl.to_owned()),
+        }
+    }
+
+    pub(super) fn min_with_inclusive(bound: Option<&Self>, incl: &str) -> Self {
+        match bound {
+            Some(b) if b.as_str() < incl => b.clone(),
+            Some(Self::Exclusive(e)) if e.as_str() == incl => Self::Exclusive(e.clone()),
+            _ => Self::Inclusive(incl.to_owned()),
+        }
+    }
+}
+
 /// Specification for one recursive `ListObjectsV2` shard stream.
 pub(super) struct ShardSpec {
     pub(super) parent_idx: usize,
@@ -152,8 +204,12 @@ pub(super) struct ShardSpec {
     pub(super) list_prefix: String,
     pub(super) start_after: Option<String>,
     pub(super) use_server_start_after: bool,
-    pub(super) end_exclusive: Option<String>,
+    pub(super) end_bound: Option<EndBound>,
     pub(super) initial_dir_rel: Option<String>,
+    /// Whether direct files of `parent_rel` should be accumulated into
+    /// `completed_top_meta`. `false` when `parent_idx` was already shallow-listed;
+    /// `true` for lexicographic range shards of a dynamically promoted directory.
+    pub(super) include_parent_files: bool,
 }
 
 /// Streaming state for a single prefix shard or coalesced lexicographic range
@@ -171,8 +227,9 @@ pub(super) struct ShardStream {
     pub(super) list_prefix: String,
     start_after: Option<String>,
     use_server_start_after: bool,
-    pub(super) end_exclusive: Option<String>,
-    /// Opened on the first [`next_step`](Self::next_step) call.
+    pub(super) end_bound: Option<EndBound>,
+    pub(super) include_parent_files: bool,
+    /// Opened on the first [`next_batch`](Self::next_batch) call.
     lister: Option<Lister>,
     filter: Option<EntryFilter>,
     /// Maximum directory depth relative to `root` to track on `stack` and emit.
@@ -218,7 +275,8 @@ impl ShardStream {
             list_prefix: spec.list_prefix,
             start_after: spec.start_after,
             use_server_start_after: spec.use_server_start_after,
-            end_exclusive: spec.end_exclusive,
+            end_bound: spec.end_bound,
+            include_parent_files: spec.include_parent_files,
             lister: None,
             filter,
             max_depth,
@@ -308,8 +366,8 @@ impl ShardStream {
             };
             match lister.try_next().await? {
                 Some(entry) => {
-                    if let Some(end) = &self.end_exclusive {
-                        if entry.path() >= end.as_str() {
+                    if let Some(end) = &self.end_bound {
+                        if end.is_past(entry.path()) {
                             self.eof = true;
                             while !self.stack.is_empty() {
                                 self.pop_top();
@@ -355,7 +413,9 @@ impl ShardStream {
                     } else {
                         rel.rsplit_once('/').map_or("", |(d, _)| d)
                     };
-                    if !is_strict_descendant(dir_path, &self.parent_rel) {
+                    let is_parent_file =
+                        !is_dir && self.include_parent_files && dir_path == self.parent_rel;
+                    if !is_parent_file && !is_strict_descendant(dir_path, &self.parent_rel) {
                         continue;
                     }
                     self.advance_stack(dir_path);

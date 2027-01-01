@@ -11,15 +11,19 @@ use tokio::task::{JoinError, JoinSet};
 use crate::backend::EntryFilter;
 use crate::{Backend, DirCache, DirMetadata, Error, Listing, Result};
 
+mod lex_split;
+mod shard_split;
 mod shard_stream;
-mod tail_split;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod timestamp_layer;
 
-use shard_stream::{ShardBatchOutcome, ShardSpec, ShardStream, entry_info, path_depth, poll_shard};
-use tail_split::SplitPlanner;
+use shard_split::{MAX_PROBE_ENTRIES, ShardSplitter};
+use shard_stream::{
+    EndBound, EntryInfo, ShardBatchOutcome, ShardSpec, ShardStream, entry_info, passes_filter,
+    path_depth, poll_shard,
+};
 
 /// Maximum directory levels below `root` to shallow-list in
 /// [`ListingMode::Hybrid`] before switching to `recursive(true)` shard streams.
@@ -54,13 +58,15 @@ pub enum ListingMode {
     /// concurrent workers. Avoids single-stream stalls when a few deep
     /// sub-prefixes hold millions of objects.
     Hierarchical,
-    /// Bounded shallow BFS prefix expansion followed by concurrent
-    /// `recursive(true)` shard streams. Wide frontier parents are coalesced
-    /// into contiguous lexicographic `start_after` ranges when supported by
-    /// the storage backend, achieving full parallelism without issuing one
-    /// LIST request per leaf directory. When concurrency slots go idle while
-    /// a few deep or skewed shards are still paging, active tail shards are
-    /// dynamically split in-place to keep workers saturated.
+    /// Bounded shallow BFS prefix seed followed by concurrent `recursive(true)`
+    /// shard streams with unified demand-driven directory splitting. Wide
+    /// frontier parents are coalesced into contiguous lexicographic `start_after`
+    /// ranges when supported by the storage backend, achieving full parallelism
+    /// without issuing one LIST request per leaf directory. Directories that
+    /// exceed the shallow-probe entry budget during seeding or have many direct
+    /// files are handed straight to the recursive worker pool and split on demand
+    /// (by `/` sub-prefixes or lexicographic key ranges) whenever worker slots
+    /// go idle.
     Hybrid,
 }
 
@@ -105,6 +111,8 @@ struct ShardPlanConfig {
     force_range_coalescing: bool,
     #[cfg(test)]
     force_dynamic_tail_split: bool,
+    #[cfg(test)]
+    max_probe_entries_override: Option<usize>,
 }
 
 impl ShardPlanConfig {
@@ -119,6 +127,8 @@ impl ShardPlanConfig {
         force_range_coalescing: false,
         #[cfg(test)]
         force_dynamic_tail_split: false,
+        #[cfg(test)]
+        max_probe_entries_override: None,
     };
 
     fn from_hybrid(config: HybridConfig) -> Self {
@@ -133,6 +143,8 @@ impl ShardPlanConfig {
             force_range_coalescing: false,
             #[cfg(test)]
             force_dynamic_tail_split: false,
+            #[cfg(test)]
+            max_probe_entries_override: None,
         }
     }
 }
@@ -275,14 +287,31 @@ impl ObjectStorageBackend {
     }
 
     async fn list_dir_unthrottled(&self, dir: &str) -> Result<Listing> {
+        self.list_dir_bounded(dir, None)
+            .await
+            .map(|opt| opt.expect("unbounded list_dir always returns Some"))
+    }
+
+    async fn list_dir_bounded(
+        &self,
+        dir: &str,
+        max_entries: Option<usize>,
+    ) -> Result<Option<Listing>> {
         let operator_dir = self.operator_dir(dir)?;
         let mut lister = self.operator.lister(&operator_dir).await?;
         let mut listing = Listing::default();
+        let mut remaining = max_entries;
         while let Some(entry) = lister.try_next().await? {
             // OpenDAL may list the directory itself, or its zero-byte marker
             // object.
             if entry.path() == operator_dir || (operator_dir == "/" && entry.path().is_empty()) {
                 continue;
+            }
+            if let Some(rem) = &mut remaining {
+                if *rem == 0 {
+                    return Ok(None);
+                }
+                *rem -= 1;
             }
             if let Some(filter) = &self.filter {
                 let url = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
@@ -300,7 +329,7 @@ impl ObjectStorageBackend {
                 info.add_to(&mut listing.files);
             }
         }
-        Ok(listing)
+        Ok(Some(listing))
     }
 
     async fn scan_sharded<F, Fut>(
@@ -322,6 +351,28 @@ impl ObjectStorageBackend {
         let root_op_dir = self.operator_dir(root)?;
         let root_prefix = root_op_dir.trim_start_matches('/').to_owned();
 
+        let native_start_after = self.operator.info().capability().list_with_start_after;
+        #[cfg(test)]
+        let allow_range_coalescing =
+            config.coalesce_ranges && (native_start_after || config.force_range_coalescing);
+        #[cfg(not(test))]
+        let allow_range_coalescing = config.coalesce_ranges && native_start_after;
+
+        #[cfg(test)]
+        let allow_dynamic_split =
+            config.dynamic_tail_split && (native_start_after || config.force_dynamic_tail_split);
+        #[cfg(not(test))]
+        let allow_dynamic_split = config.dynamic_tail_split && native_start_after;
+
+        #[cfg(test)]
+        let max_probe_entries = config
+            .max_probe_entries_override
+            .unwrap_or(MAX_PROBE_ENTRIES);
+        #[cfg(not(test))]
+        let max_probe_entries = MAX_PROBE_ENTRIES;
+
+        let phase1_entry_limit = allow_dynamic_split.then_some(max_probe_entries);
+
         let mut nodes = vec![ExpandedNode {
             rel_path: String::new(),
             operator_dir: root_op_dir,
@@ -331,24 +382,43 @@ impl ObjectStorageBackend {
             pending_children: 0,
         }];
         let mut frontier_parents: Vec<(usize, Vec<ChildSubdir>)> = Vec::new();
+        let mut overflow_shards: VecDeque<ShardSpec> = VecDeque::new();
         let mut current_level: Vec<(usize, String)> = vec![(0, root.to_owned())];
         let mut total_expand_calls = 0usize;
 
         let max_expand_depth = config.max_expand_depth.max(1);
         let max_depth = self.max_depth;
 
-        // Phase 1: Bounded shallow BFS expansion.
+        // Phase 1: Bounded shallow BFS seed. Directories exceeding the entry
+        // budget are handed straight to Phase 2 so the demand-driven splitter
+        // can parallelize them across all workers instead of stalling BFS.
         for depth in 0..max_expand_depth {
             if current_level.is_empty() {
                 break;
             }
             total_expand_calls += current_level.len();
-            let listed = list_level_concurrent(self, &current_level, max_conc, &permits).await?;
+            let listed =
+                list_level_concurrent(self, &current_level, max_conc, &permits, phase1_entry_limit)
+                    .await?;
 
             let mut next_level: Vec<(usize, String)> = Vec::new();
             let can_expand_deeper = depth + 1 < max_expand_depth;
 
-            for (node_idx, listing) in listed {
+            for (node_idx, maybe_listing) in listed {
+                let Some(listing) = maybe_listing else {
+                    nodes[node_idx].pending_children = 1;
+                    overflow_shards.push_back(ShardSpec {
+                        parent_idx: node_idx,
+                        parent_rel: nodes[node_idx].rel_path.clone(),
+                        list_prefix: nodes[node_idx].operator_dir.clone(),
+                        start_after: None,
+                        use_server_start_after: false,
+                        end_bound: None,
+                        initial_dir_rel: None,
+                        include_parent_files: true,
+                    });
+                    continue;
+                };
                 nodes[node_idx].direct_file_count = listing.files.file_count;
                 nodes[node_idx].meta = listing.files;
 
@@ -400,19 +470,6 @@ impl ObjectStorageBackend {
             current_level = next_level;
         }
 
-        let native_start_after = self.operator.info().capability().list_with_start_after;
-        #[cfg(test)]
-        let allow_range_coalescing =
-            config.coalesce_ranges && (native_start_after || config.force_range_coalescing);
-        #[cfg(not(test))]
-        let allow_range_coalescing = config.coalesce_ranges && native_start_after;
-
-        #[cfg(test)]
-        let allow_dynamic_split =
-            config.dynamic_tail_split && (native_start_after || config.force_dynamic_tail_split);
-        #[cfg(not(test))]
-        let allow_dynamic_split = config.dynamic_tail_split && native_start_after;
-
         let split_check_entries = if allow_dynamic_split {
             config.dynamic_split_min_entries
         } else {
@@ -420,13 +477,14 @@ impl ObjectStorageBackend {
         };
 
         let desired_shards = max_conc.saturating_mul(4).clamp(64, 4_096);
-        let mut pending_shards = plan_shards(
+        let mut pending_shards = overflow_shards;
+        pending_shards.append(&mut plan_shards(
             &mut nodes,
             frontier_parents,
             desired_shards,
             allow_range_coalescing,
             native_start_after,
-        );
+        ));
 
         // Phase 2: Stream recursive shards across Tokio worker threads under
         // the semaphore so XML deserialization and metadata aggregation scale
@@ -435,12 +493,13 @@ impl ObjectStorageBackend {
 
         // A probe borrows its shard's slot and permit. Keep polling other
         // scans while the probe waits for storage, even with a shared limiter.
-        let planner = SplitPlanner {
-            backend: self.clone(),
-            root_prefix: Arc::from(root_prefix.as_str()),
+        let mut splitter = ShardSplitter::new(
+            self.clone(),
+            Arc::from(root_prefix.as_str()),
             native_start_after,
             allow_range_coalescing,
-        };
+        );
+        splitter.max_probe_entries = max_probe_entries;
         let mut probes = JoinSet::new();
 
         loop {
@@ -471,7 +530,7 @@ impl ObjectStorageBackend {
             tokio::select! {
                 Some(result) = probes.join_next(), if !probes.is_empty() => {
                     let (mut shard, permit, plans) = result.map_err(join_error)??;
-                    planner.apply(plans, &mut shard, &mut nodes, &mut pending_shards, idle);
+                    splitter.apply(plans, &mut shard, &mut nodes, &mut pending_shards, idle);
                     in_flight.spawn(poll_shard(shard, permit));
                 }
                 Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
@@ -483,10 +542,15 @@ impl ObjectStorageBackend {
                         ShardBatchOutcome::More => {}
                         ShardBatchOutcome::SplitCheck(entry) => {
                             // One free slot should not trigger a probe on every busy shard.
-                            if pending_shards.is_empty()
-                                && probes.len() < idle.min(permits.available_permits())
-                            {
-                                probes.spawn(planner.clone().probe(shard, permit, entry));
+                            let free_slots = idle.min(permits.available_permits());
+                            if pending_shards.is_empty() && probes.len() < free_slots {
+                                let target_splits = free_slots.clamp(2, 64);
+                                probes.spawn(splitter.clone().probe(
+                                    shard,
+                                    permit,
+                                    entry,
+                                    target_splits,
+                                ));
                                 continue;
                             }
                         }
@@ -632,8 +696,9 @@ async fn list_one_with_permit(
     node_idx: usize,
     url: String,
     permit: OwnedSemaphorePermit,
-) -> Result<(usize, Listing)> {
-    let res = backend.list_dir_unthrottled(&url).await;
+    max_entries: Option<usize>,
+) -> Result<(usize, Option<Listing>)> {
+    let res = backend.list_dir_bounded(&url, max_entries).await;
     drop(permit);
     res.map(|listing| (node_idx, listing))
 }
@@ -643,7 +708,8 @@ async fn list_level_concurrent(
     level: &[(usize, String)],
     max_conc: usize,
     permits: &Arc<Semaphore>,
-) -> Result<Vec<(usize, Listing)>> {
+    max_entries: Option<usize>,
+) -> Result<Vec<(usize, Option<Listing>)>> {
     let mut pending = level.iter().cloned().collect::<VecDeque<_>>();
     let mut in_flight = JoinSet::new();
     let mut results = Vec::with_capacity(level.len());
@@ -654,7 +720,13 @@ async fn list_level_concurrent(
                 break;
             };
             if let Some((node_idx, url)) = pending.pop_front() {
-                in_flight.spawn(list_one_with_permit(backend.clone(), node_idx, url, permit));
+                in_flight.spawn(list_one_with_permit(
+                    backend.clone(),
+                    node_idx,
+                    url,
+                    permit,
+                    max_entries,
+                ));
             }
         }
 
@@ -672,7 +744,13 @@ async fn list_level_concurrent(
             {
                 let permit = permit_res.expect("concurrency semaphore closed unexpectedly");
                 if let Some((node_idx, url)) = pending.pop_front() {
-                    in_flight.spawn(list_one_with_permit(backend.clone(), node_idx, url, permit));
+                    in_flight.spawn(list_one_with_permit(
+                        backend.clone(),
+                        node_idx,
+                        url,
+                        permit,
+                        max_entries,
+                    ));
                 }
             }
         }
@@ -760,16 +838,20 @@ fn plan_shards(
                 let hi = (r + 1) * count / target_ranges;
                 let start_after = (lo > 0)
                     .then(|| replace_trailing_slash_with_zero(&subdirs[lo - 1].operator_dir));
-                let end_exclusive = (hi < count)
-                    .then(|| replace_trailing_slash_with_zero(&subdirs[hi - 1].operator_dir));
+                let end_bound = (hi < count).then(|| {
+                    EndBound::Exclusive(replace_trailing_slash_with_zero(
+                        &subdirs[hi - 1].operator_dir,
+                    ))
+                });
                 shards.push_back(ShardSpec {
                     parent_idx,
                     parent_rel: parent_rel.clone(),
                     list_prefix: parent_op_dir.clone(),
                     start_after,
                     use_server_start_after,
-                    end_exclusive,
+                    end_bound,
                     initial_dir_rel: None,
+                    include_parent_files: false,
                 });
             }
         } else {
@@ -781,8 +863,9 @@ fn plan_shards(
                     list_prefix: sub.operator_dir,
                     start_after: None,
                     use_server_start_after: false,
-                    end_exclusive: None,
+                    end_bound: None,
                     initial_dir_rel: Some(sub.rel_path),
+                    include_parent_files: false,
                 });
             }
         }
